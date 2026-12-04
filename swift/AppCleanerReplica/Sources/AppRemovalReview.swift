@@ -14,9 +14,17 @@ struct AppRemovalReview {
     }
 
     struct Item: Identifiable {
-        enum Target {
+        enum Target: Equatable {
             case file(RemovalTarget)
             case dock(DockItem)
+
+            static func == (lhs: Self, rhs: Self) -> Bool {
+                switch (lhs, rhs) {
+                case (.file(let first), .file(let second)): return first == second
+                case (.dock(let first), .dock(let second)): return first.id == second.id
+                default: return false
+                }
+            }
 
             var url: URL {
                 switch self {
@@ -53,6 +61,18 @@ struct AppRemovalReview {
 
     let origin: Origin
     let groups: [Group]
+
+    var visibleGroups: [Group] {
+        var seen = Set<String>()
+        return groups.map { group in
+            Group(app: group.app, input: group.input, items: group.items.filter { seen.insert($0.id).inserted })
+        }
+    }
+
+    func uniqueSelectedItems(in selection: Set<String>) -> [Item] {
+        var seen = Set<String>()
+        return groups.flatMap(\.items).filter { selection.contains($0.id) && seen.insert($0.id).inserted }
+    }
 }
 
 struct TrashReviewOffer: Identifiable {

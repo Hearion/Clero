@@ -19,4 +19,4 @@ xcrun --sdk macosx clang -isysroot "$SDK" -Wno-deprecated-declarations \
 xcrun --sdk macosx swiftc -sdk "$SDK" -parse-as-library -module-cache-path "$PWD/build/app-discovery-module-cache" \
     -framework CoreServices -I "$SOURCE_DIR/Native" "${sources[@]}" "$FIXTURES/Main.swift" \
     tools/app-discovery-tests.swift "$FIXTURES/bridge.o" -o "$FIXTURES/test"
-HOME="$FIXTURES/home" CFFIXED_USER_HOME="$FIXTURES/home" "$FIXTURES/test" "$FIXTURES/home"
+CFFIXED_USER_HOME="$FIXTURES/home" "$FIXTURES/test" "$FIXTURES/home"

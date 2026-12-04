@@ -198,7 +198,7 @@ private struct RemovalPreviewItem {
         case remainingFile(String)
         case shortPreference(identifier: String, sourceDomain: String)
         case registeredApplications(Set<String>)
-        case sharedApplicationFiles(identifier: String, knownPaths: [URL], helpers: Set<String>)
+        case sharedApplicationFiles(knownPaths: [String: [URL]], helpers: Set<String>)
 
         var isInstalled: Bool {
             switch self {
@@ -207,10 +207,17 @@ private struct RemovalPreviewItem {
                 return Scanner.shared.registeredApplicationOwnsShortPreference(identifier, sourceDomain: sourceDomain)
             case .registeredApplications(let ids):
                 return ids.contains(where: Scanner.shared.hasRegisteredApplication(withIdentifier:))
-            case .sharedApplicationFiles(let identifier, let paths, let helpers):
-                return Scanner.shared.hasInstalledCopy(withIdentifier: identifier, knownAt: paths) ||
+            case .sharedApplicationFiles(let pathsByIdentifier, let helpers):
+                return pathsByIdentifier.contains {
+                    Scanner.shared.hasInstalledCopy(withIdentifier: $0.key, knownAt: $0.value)
+                } ||
                     helpers.contains(where: Scanner.shared.hasRegisteredApplication(withIdentifier:))
             }
+        }
+
+        func waitsForRetry(in paths: Set<URL>) -> Bool {
+            guard case .sharedApplicationFiles(let pathsByIdentifier, _) = self else { return false }
+            return pathsByIdentifier.values.contains { !paths.isDisjoint(with: $0) }
         }
     }
 
@@ -232,9 +239,9 @@ private struct RemovalPreviewItem {
         return applications.first { $0.target == scannedTarget }
     }
 
-    var associatedApplicationID: String? {
-        guard applicationBundle == nil, case .registeredApplications? = owner else { return nil }
-        return applications.first?.revision.identifier
+    var associatedApplicationIDs: Set<String> {
+        guard applicationBundle == nil, case .registeredApplications? = owner else { return [] }
+        return Set(applications.map(\.revision.identifier)).subtracting([""])
     }
 }
 
@@ -1887,18 +1894,20 @@ final class AppStore: ObservableObject {
     var previewItemCount: Int {
         if restoring { return restoreIDs.count }
         if removalBatch == nil, let review = appRemovalReview {
-            return review.groups.flatMap(\.items).reduce(0) { count, item in
-                count + (reviewSelection.contains(item.id) ? item.itemCount : 0)
-            }
+            return review.uniqueSelectedItems(in: reviewSelection).reduce(0) { $0 + $1.itemCount }
         }
+        return preparedRemovalItemCount
+    }
+
+    private var preparedRemovalItemCount: Int {
         return previewItems.values.reduce(dockPreview.count) { $0 + $1.itemCount }
     }
 
     var previewDockCount: Int {
         guard !restoring, removalBatch == nil, let review = appRemovalReview else { return dockPreview.count }
-        return review.groups.flatMap(\.items).filter { item in
-            guard case .dock = item.target else { return false }
-            return reviewSelection.contains(item.id)
+        return review.uniqueSelectedItems(in: reviewSelection).filter { item in
+            if case .dock = item.target { return true }
+            return false
         }.count
     }
 
@@ -2793,7 +2802,8 @@ final class AppStore: ObservableObject {
             let groups = review.groups.compactMap { group -> AppRemovalReview.Group? in
                 guard group.input.target.isCurrent, group.input.original.map(preferences.mayRemove) != false,
                       origin != .trash || trashWatcher.canInspect(group.input.target) else { return nil }
-                let eligible = group.items.filter { preferences.mayRemove($0.target.url) && itemIDs.insert($0.id).inserted }
+                let eligible = group.items.filter { preferences.mayRemove($0.target.url) }
+                itemIDs.formUnion(eligible.map(\.id))
                 return .init(app: group.app, input: group.input, items: eligible)
             }
             guard !itemIDs.isEmpty else {
@@ -2853,25 +2863,30 @@ final class AppStore: ObservableObject {
             return checked
         }
         if applicable.count != files.count { reviewMessage = "已保留指向其他应用副本的别名。" }
-        let sharedIDs = Set(files.compactMap(\.associatedApplicationID)).intersection(selected.keys).subtracting([""])
+        let selectedIDs = Set(selected.keys)
+        let sharedIDs = Set(files.flatMap { file -> Set<String> in
+            let owners = file.associatedApplicationIDs
+            return owners.isDisjoint(with: selectedIDs) ? [] : owners
+        })
         guard !sharedIDs.isEmpty else { return applicable }
         let installed = Dictionary(grouping: (applications + additionalApplications).flatMap(\.installations),
                                    by: \.bundleRevision.identifier)
         let knownPaths = installed.mapValues { $0.map(\.path) }
-        let surviving = Set(selected.compactMap { identifier, bundles -> String? in
-            guard sharedIDs.contains(identifier) else { return nil }
-            let removing = Set(bundles.map { $0.url.path })
+        let surviving = sharedIDs.filter { identifier in
+            let removing = Set(selected[identifier, default: []].map { $0.url.path })
             return Scanner.shared.hasInstalledCopy(withIdentifier: identifier, knownAt: knownPaths[identifier] ?? [],
-                                                   excluding: removing) ? identifier : nil
-        })
+                                                   excluding: removing)
+        }
         let remaining = applicable.compactMap { file -> RemovalPreviewItem? in
-            guard let id = file.associatedApplicationID, sharedIDs.contains(id),
+            let owners = file.associatedApplicationIDs
+            guard !owners.isDisjoint(with: selectedIDs),
                   case .registeredApplications(let helpers)? = file.owner else { return file }
-            guard !surviving.contains(id) else { return nil }
+            guard surviving.isDisjoint(with: owners) else { return nil }
             // Validate a process-owned lock while its planned executable is still in place.
             guard file.ownedLock == nil else { return file }
             var checked = file
-            checked.owner = .sharedApplicationFiles(identifier: id, knownPaths: knownPaths[id] ?? [], helpers: helpers)
+            let paths = Dictionary(uniqueKeysWithValues: owners.map { ($0, knownPaths[$0] ?? []) })
+            checked.owner = .sharedApplicationFiles(knownPaths: paths, helpers: helpers)
             return checked
         }
         if remaining.count < applicable.count { reviewMessage = "检测到其他安装，已保留共享关联文件。" }
@@ -2972,7 +2987,7 @@ final class AppStore: ObservableObject {
             removalProgress = RemovalProgress(total: restoreIDs.count)
             Task { await confirmRestore() }
         } else {
-            removalProgress = RemovalProgress(total: previewItemCount)
+            removalProgress = RemovalProgress(total: preparedRemovalItemCount)
             Task { await confirmRemoval() }
         }
     }
@@ -3029,8 +3044,8 @@ final class AppStore: ObservableObject {
                 return false
             }
             let selectedGroups = groups.filter { group in group.items.contains { selected.contains($0.id) } }
-            var owners: [String: String] = [:]
-            var applications: [String: AppInstallation] = [:]
+            var owners: [String: Set<String>] = [:]
+            var applications: [String: Set<AppInstallation>] = [:]
             for group in selectedGroups {
                 let app = AppInstallation(target: group.input.target, revision: group.app.bundleRevision)
                 guard app.matches() else {
@@ -3038,12 +3053,14 @@ final class AppStore: ObservableObject {
                     return false
                 }
                 for item in group.items where selected.contains(item.id) {
-                    applications[item.id] = app
-                    if review.origin == .trash, case .file = item.target { owners[item.id] = group.app.bundleID }
+                    applications[item.id, default: []].insert(app)
+                    if review.origin == .trash, case .file = item.target {
+                        owners[item.id, default: []].insert(app.revision.identifier)
+                    }
                 }
             }
             if review.origin == .trash {
-                if Set(owners.values).contains(where: Scanner.shared.hasRegisteredApplication(withIdentifier:)) {
+                if Set(owners.values.flatMap { $0 }).contains(where: Scanner.shared.hasRegisteredApplication(withIdentifier:)) {
                     lastRemoved = "检测到应用的其他副本。请关闭窗口后重新检查关联文件。"
                     return false
                 }
@@ -3068,24 +3085,31 @@ final class AppStore: ObservableObject {
                 resetReviewError = nil
             }
             if isRemovalRetry { return validateReviewedApplications() }
-            let files: [(RemovalTarget, AppRemovalReview.Item)] = items.compactMap { item in
-                guard case .file(let target) = item.target else { return nil }
-                return (target, item)
-            }
-            let dockItems = items.compactMap { entry -> (DockItem, [AppInstallation])? in
-                if case .dock(let item) = entry.target {
-                    return (item, applications[entry.id].map { [$0] } ?? [])
+            let occurrences = Dictionary(grouping: items, by: \.id)
+            var reviewedFiles: [RemovalPreviewItem] = []
+            var dockItems: [(DockItem, [AppInstallation])] = []
+            for item in review.uniqueSelectedItems(in: selected) {
+                let matches = occurrences[item.id, default: []]
+                let locks = Set(matches.compactMap(\.ownedLock))
+                let aliases = Set(matches.compactMap(\.finderAlias))
+                guard matches.allSatisfy({ $0.target == item.target }), locks.count <= 1, aliases.count <= 1 else {
+                    lastRemoved = "关联文件的位置或文件身份已变化，请重新检查移除项目。"
+                    return false
                 }
-                return nil
-            }
-            let reviewedFiles = files.map { target, item in
-                var registeredOwners = item.helperIdentifiers
-                if let id = owners[item.id] { registeredOwners.insert(id) }
-                return RemovalPreviewItem(path: target.url, size: item.size, itemCount: item.itemCount,
-                                          ownedLock: item.ownedLock,
-                                          owner: item.finderAlias == nil ? .registeredApplications(registeredOwners) : nil,
-                                          scannedTarget: target, applications: applications[item.id].map { [$0] } ?? [],
-                                          finderAlias: item.finderAlias)
+                let installations = Array(applications[item.id, default: []])
+                switch item.target {
+                case .dock(let tile):
+                    dockItems.append((tile, installations))
+                case .file(let target):
+                    let registeredOwners = matches.reduce(into: owners[item.id, default: []]) {
+                        $0.formUnion($1.helperIdentifiers)
+                    }
+                    reviewedFiles.append(RemovalPreviewItem(
+                        path: target.url, size: item.size, itemCount: item.itemCount, ownedLock: locks.first,
+                        owner: aliases.isEmpty ? .registeredApplications(registeredOwners) : nil,
+                        scannedTarget: target, applications: installations, finderAlias: aliases.first
+                    ))
+                }
             }
             let preparedFiles = review.origin == .drop
                 ? preservingSharedApplicationFiles(in: reviewedFiles, additionalApplications: review.groups.map(\.app))
@@ -3195,11 +3219,12 @@ final class AppStore: ObservableObject {
 
     private nonisolated static func removeFile(_ target: RemovalTarget, permanent: Bool,
                                                item: RemovalPreviewItem?, removed: Set<FileIdentity>,
-                                               safariRegistry: LegacySafariRegistry?) -> FileRemovalResult {
+                                               safariRegistry: LegacySafariRegistry?, waitsForOwnerRetry: Bool) -> FileRemovalResult {
         guard item?.applications.allSatisfy({ $0.matches(afterRemoving: removed) }) != false else {
             return .failed("应用的位置、标识或版本已变化，请重新检查移除项目。", retryable: false)
         }
         guard item?.owner?.isInstalled != true else {
+            if waitsForOwnerRetry { return .failed("相关应用移除后可重试此文件。", retryable: true) }
             return .failed("已检测到使用此文件的应用，请重新扫描。", retryable: false)
         }
         if let alias = item?.finderAlias {
@@ -3240,7 +3265,7 @@ final class AppStore: ObservableObject {
     private func confirmRemoval() async {
         var removed = Set<String>()
         let dockCount = dockPreview.count
-        var batch = removalBatch ?? RemovalBatch(fileCount: previewItemCount - dockCount, dockCount: dockCount,
+        var batch = removalBatch ?? RemovalBatch(fileCount: preparedRemovalItemCount - dockCount, dockCount: dockCount,
                                                  permanent: previewRemovalMethod == .permanent)
         if removalBatch == nil {
             let extensions = Set(previewItems.values.compactMap(\.legacySafari))
@@ -3325,9 +3350,10 @@ final class AppStore: ObservableObject {
             let removedApplications = batch.removedApplications
             let safari = item?.legacySafari
             let safariRegistry = safari == nil ? nil : batch.legacySafari?.registry
+            let waitsForOwnerRetry = item?.owner?.waitsForRetry(in: retryable) == true
             let result = await Task.detached(priority: .userInitiated) {
                 Self.removeFile(target, permanent: permanent, item: item, removed: removedApplications,
-                                safariRegistry: safariRegistry)
+                                safariRegistry: safariRegistry, waitsForOwnerRetry: waitsForOwnerRetry)
             }.value
             switch result {
             case .removed(let trashed):
@@ -4540,7 +4566,7 @@ struct RemoveSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 7) {
                         if let review = store.appRemovalReview, !store.isRemovalRetry {
-                            ForEach(review.groups) { group in
+                            ForEach(review.visibleGroups) { group in
                                 Text(group.app.name).font(.headline)
                                 ForEach(group.items) { item in reviewRow(item) }
                             }
