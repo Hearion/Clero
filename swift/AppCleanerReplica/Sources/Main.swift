@@ -225,7 +225,7 @@ private struct RemovalPreviewItem {
     var applications: [AppInstallation] = []
     var finderAlias: FinderAlias? = nil
     var removesAliasApplication = false
-    var legacySafariRegistry: LegacySafariRegistry? = nil
+    var legacySafari: LegacySafariRemoval? = nil
 
     var applicationBundle: AppInstallation? {
         guard let scannedTarget else { return nil }
@@ -256,6 +256,16 @@ private enum FileRemovalResult: Sendable {
     case failed(String, retryable: Bool)
 }
 
+private struct LegacySafariRemovalBatch {
+    var registry: LegacySafariRegistry
+    var pendingFiles: [LegacySafariRemoval: Set<URL>]
+
+    var ready: [LegacySafariRemoval] {
+        pendingFiles.compactMap { $0.value.isEmpty ? $0.key : nil }
+            .sorted { $0.archive.url.path < $1.archive.url.path }
+    }
+}
+
 private struct RemovalBatch {
     let id = UUID()
     let date = Date()
@@ -265,6 +275,7 @@ private struct RemovalBatch {
     var removedFiles = 0
     var removedDockIcons = 0
     var removedApplications = Set<FileIdentity>()
+    var legacySafari: LegacySafariRemovalBatch? = nil
     var notices: [String] = []
     var historyWriteError: String?
     var stopped = false
@@ -1858,8 +1869,11 @@ final class AppStore: ObservableObject {
     var isRemovalRetry: Bool { removalBatch != nil }
 
     var canRetryRemoval: Bool {
-        isRemovalRetry && (!removalPreview.isEmpty || !dockPreview.isEmpty || needsRemovalHistorySave)
+        isRemovalRetry && (!removalPreview.isEmpty || !dockPreview.isEmpty || needsRemovalHistorySave ||
+                           removalBatch?.legacySafari?.ready.isEmpty == false)
     }
+
+    var previewUpdatesSafariRegistration: Bool { previewItems.values.contains { $0.legacySafari != nil } }
 
     var canRetryRestore: Bool { restoring && (!restoreIDs.isEmpty || needsRestoreHistorySave) }
 
@@ -3116,7 +3130,8 @@ final class AppStore: ObservableObject {
     }
 
     private nonisolated static func removeFile(_ target: RemovalTarget, permanent: Bool,
-                                               item: RemovalPreviewItem?, removed: Set<FileIdentity>) -> FileRemovalResult {
+                                               item: RemovalPreviewItem?, removed: Set<FileIdentity>,
+                                               safariRegistry: LegacySafariRegistry?) -> FileRemovalResult {
         guard item?.applications.allSatisfy({ $0.matches(afterRemoving: removed) }) != false else {
             return .failed("应用的位置、标识或版本已变化，请重新检查移除项目。", retryable: false)
         }
@@ -3132,7 +3147,7 @@ final class AppStore: ObservableObject {
             }
         }
         guard target.isCurrent else { return .failed("项目位置已变化，请重新检查。", retryable: false) }
-        guard item?.legacySafariRegistry?.isCurrent != false else {
+        guard safariRegistry?.isCurrent != false else {
             return .failed("旧版 Safari 扩展的注册记录已变化，请重新扫描。", retryable: false)
         }
         guard item?.ownedLock?.isCurrent != false else { return .failed("锁文件的所属进程已变化。", retryable: false) }
@@ -3163,6 +3178,13 @@ final class AppStore: ObservableObject {
         let dockCount = dockPreview.count
         var batch = removalBatch ?? RemovalBatch(fileCount: previewItemCount - dockCount, dockCount: dockCount,
                                                  permanent: previewRemovalMethod == .permanent)
+        if removalBatch == nil {
+            let extensions = Set(previewItems.values.compactMap(\.legacySafari))
+            if let first = extensions.first {
+                let pending = Dictionary(uniqueKeysWithValues: extensions.map { item in (item, Set(item.files.map(\.url))) })
+                batch.legacySafari = LegacySafariRemovalBatch(registry: first.registry, pendingFiles: pending)
+            }
+        }
         batch.historyWriteError = nil
         let permanent = batch.permanent
         let dockDeferred = dockCount > 0 && removalProgress?.stopRequested == true
@@ -3212,7 +3234,8 @@ final class AppStore: ObservableObject {
         let pending = Set(removalPreview)
         var attempted = Set<URL>()
         var retryable = Set<URL>()
-        var failures = removalFailures.filter { !pending.contains($0.url) }
+        let registrationRetries = Set(batch.legacySafari?.ready.map(\.archive.url) ?? [])
+        var failures = removalFailures.filter { !pending.contains($0.url) && !registrationRetries.contains($0.url) }
         for url in locks + bundles + otherFiles {
             if removalProgress?.stopRequested == true { break }
             let item = previewItems[url]
@@ -3236,8 +3259,11 @@ final class AppStore: ObservableObject {
             }
             let applications = item?.applications ?? []
             let removedApplications = batch.removedApplications
+            let safari = item?.legacySafari
+            let safariRegistry = safari == nil ? nil : batch.legacySafari?.registry
             let result = await Task.detached(priority: .userInitiated) {
-                Self.removeFile(target, permanent: permanent, item: item, removed: removedApplications)
+                Self.removeFile(target, permanent: permanent, item: item, removed: removedApplications,
+                                safariRegistry: safariRegistry)
             }.value
             switch result {
             case .removed(let trashed):
@@ -3246,9 +3272,11 @@ final class AppStore: ObservableObject {
                     batch.removedApplications.insert(target.identity)
                 }
                 batch.removedFiles += itemCount
+                if let safari { batch.legacySafari?.pendingFiles[safari]?.remove(url) }
                 appendHistory(RemovalEntry(id: UUID(), session: batch.id, date: batch.date,
                     size: item?.size ?? 0, original: target, trashed: trashed, restored: false,
-                    permanent: permanent ? true : nil, operation: appRemovalReview?.origin == .reset ? .reset : nil))
+                    permanent: permanent ? true : nil, operation: appRemovalReview?.origin == .reset ? .reset : nil,
+                    legacySafariRegistration: !permanent && safari?.archive == target ? safari?.registration : nil))
             case .failed(let message, let canRetry):
                 failures.append(.init(url: url, message: message))
                 if canRetry { retryable.insert(url) }
@@ -3265,6 +3293,27 @@ final class AppStore: ObservableObject {
         let pendingMessage = batch.historyWriteError == nil ? "停止时尚未处理。" : "请保存移除记录后继续。"
         failures += notAttempted.map { .init(url: $0, message: pendingMessage) }
         retryable.formUnion(notAttempted)
+        if batch.historyWriteError == nil, var safari = batch.legacySafari {
+            for extensionRemoval in safari.ready {
+                let archive = extensionRemoval.archive.url
+                let registry = safari.registry
+                removalProgress?.currentPath = registry.target.url.path
+                guard extensionRemoval.filesAreAbsent else {
+                    failures.append(.init(url: archive, message: "扩展文件已重新出现，未更新 Safari 注册记录。"))
+                    continue
+                }
+                do {
+                    let updated = try await Task.detached(priority: .userInitiated) {
+                        try extensionRemoval.registration.remove(matching: registry.target, contents: registry.data)
+                    }.value
+                    safari.registry = LegacySafariRegistry(target: updated.target, data: updated.data)
+                    safari.pendingFiles.removeValue(forKey: extensionRemoval)
+                } catch {
+                    failures.append(.init(url: archive, message: "无法更新 Safari 注册记录。\(error.localizedDescription)"))
+                }
+            }
+            batch.legacySafari = safari
+        }
         installationsNeedScan = installationsNeedScan || applications.contains { app in
             let hasAliases = app.dependencies.contains { $0.finderAlias != nil }
             return (!app.copies.isEmpty || hasAliases) &&
@@ -3412,6 +3461,7 @@ final class AppStore: ObservableObject {
     func canRemoveExtension(_ item: ExtensionRecord) -> Bool {
         item.removable && item.removalTarget?.url.path == item.path.path && preferences.mayRemove(item.path)
             && item.legacySafariRemoval?.cache.map { preferences.mayRemove($0.url) } != false
+            && item.legacySafariRemoval.map { preferences.mayRemove($0.registry.target.url) } != false
     }
 
     func setExtensionsChecked(_ checked: Bool, items: [ExtensionRecord]) {
@@ -3452,10 +3502,10 @@ final class AppStore: ObservableObject {
                 continue
             }
             valid.append(RemovalPreviewItem(path: item.path, size: item.size - (safari?.cacheSize ?? 0),
-                                            scannedTarget: target, legacySafariRegistry: safari?.registry))
+                                            scannedTarget: target, legacySafari: safari))
             if let safari, let cache = safari.cache {
                 valid.append(RemovalPreviewItem(path: cache.url, size: safari.cacheSize,
-                                                scannedTarget: cache, legacySafariRegistry: safari.registry))
+                                                scannedTarget: cache, legacySafari: safari))
             }
         }
         if !changed.isEmpty {
@@ -3475,11 +3525,15 @@ final class AppStore: ObservableObject {
     }
 
     private func validateLegacySafariRemovalReview() -> Bool {
-        // Check every reviewed part before moving any of them. The executor
-        // still checks individual identities and records each successful move.
-        let files = previewItems.values.filter { $0.legacySafariRegistry != nil }
-        let registries = Set(files.compactMap(\.legacySafariRegistry))
-        guard registries.allSatisfy(\.isCurrent),
+        let files = previewItems.values.filter { $0.legacySafari != nil }
+        let extensions = Set(files.compactMap(\.legacySafari))
+        let registries = Set(extensions.map { removalBatch?.legacySafari?.registry ?? $0.registry }
+            + (removalBatch?.legacySafari.map { [$0.registry] } ?? []))
+        let hasAllFiles = removalBatch != nil || extensions.allSatisfy { item in
+            item.files.allSatisfy { previewItems[$0.url]?.legacySafari == item }
+        }
+        guard hasAllFiles, registries.count <= 1,
+              registries.allSatisfy({ $0.isCurrent && preferences.mayRemove($0.target.url) }),
               files.allSatisfy({ $0.scannedTarget.map(isCurrentExtensionTarget) == true }) else {
             lastRemoved = "旧版 Safari 扩展的注册记录、文件或移除权限已变化。请重新扫描后选择。"
             return false
@@ -4406,6 +4460,9 @@ struct RemoveSheet: View {
                 if store.previewDockCount > 0 {
                     Text(store.restoring ? "将恢复 \(icons) 个 Dock 图标。" : "将从 Dock 移除 \(icons) 个图标。")
                         .foregroundStyle(.secondary)
+                }
+                if store.previewUpdatesSafariRegistration {
+                    Text("移除扩展文件后，也会清除对应的 Safari 注册条目。").foregroundStyle(.secondary)
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 7) {

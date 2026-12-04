@@ -279,7 +279,7 @@ struct ExtensionsPane: View {
             if let pane = item.preferencePane { preferencePaneButton(pane) }
             Button("添加到排除列表") { store.preferences.addExclusions([item.path], in: .applications) }
             if removable {
-                Button(isLegacySafari ? "预览移除扩展文件…" : "预览移除…") { store.removeExtension(item) }
+                Button("预览移除…") { store.removeExtension(item) }
             }
         })
     }

@@ -24,9 +24,10 @@ trap cleanup EXIT
 mkdir "$destination" "$source"
 cp tools/removal-history-tests.swift "$fixture/main.swift"
 sources=swift/AppCleanerReplica/Sources
+registration_source=${CLERO_LEGACY_SAFARI_REGISTRATION_SOURCE:-$sources/LegacySafariRegistration.swift}
 xcrun --sdk macosx swiftc -O -whole-module-optimization \
     "$sources/RemovalHistory.swift" "$sources/CrossVolumeRestoration.swift" "$sources/DockPreferences.swift" \
-    "$fixture/main.swift" -o "$fixture/removal-history-tests"
+    "$registration_source" "$fixture/main.swift" -o "$fixture/removal-history-tests"
 
 hdiutil create -size 128m -fs APFS -volname "CleroRestore-${fixture##*.}" "$fixture/destination.dmg" >/dev/null
 hdiutil create -size 32m -fs HFS+ -volname "CleroTrash-${fixture##*.}" "$fixture/source.dmg" >/dev/null

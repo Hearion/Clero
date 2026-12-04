@@ -119,6 +119,8 @@ enum RestoreStatus: String, LocalizedError {
     case permanentlyRemoved = "已永久删除"
     case trashUnavailable = "废纸篓位置不可用"
     case finishCrossVolumeRestore = "跨卷恢复待完成"
+    case finishSafariRegistrationRestore = "Safari 扩展注册待恢复"
+    case safariArchiveChanged = "已恢复的 Safari 扩展文件已变化"
     case crossVolumeDestinationChanged = "跨卷恢复的目标文件已变化"
     case crossVolumeSourceChanged = "废纸篓中的文件在跨卷恢复期间已变化"
     case parentUnavailable = "原文件夹不可用"
@@ -128,7 +130,9 @@ enum RestoreStatus: String, LocalizedError {
     case dockUnavailable = "Dock 设置不可用"
 
     var errorDescription: String? { rawValue }
-    var isRestorable: Bool { self == .ready || self == .dockRemoved || self == .finishCrossVolumeRestore }
+    var isRestorable: Bool {
+        self == .ready || self == .dockRemoved || self == .finishCrossVolumeRestore || self == .finishSafariRegistrationRestore
+    }
 }
 
 enum RemovalOperation: String, Codable {
@@ -148,6 +152,7 @@ struct RemovalEntry: Codable, Identifiable {
     var dockRemoval: DockRemoval? = nil
     var restoredTarget: RemovalTarget? = nil
     var crossVolumeRestore: CrossVolumeRestoration? = nil
+    var legacySafariRegistration: LegacySafariRegistration? = nil
 
     var name: String {
         if let dockRemoval { return dockRemoval.item.name + " · Dock 图标" }
@@ -165,7 +170,11 @@ struct RemovalEntry: Codable, Identifiable {
         if restored { return .restored }
         if let dockRemoval { return dock.restoreStatus(dockRemoval) }
         if permanent == true { return .permanentlyRemoved }
-        if completedFileRestoration != nil { return .restored }
+        guard safariRegistrationMatchesArchive else { return .safariArchiveChanged }
+        if completedFileRestoration != nil {
+            return legacySafariRegistration?.isRestored == false ? .finishSafariRegistrationRestore : .restored
+        }
+        if legacySafariRegistration != nil, restoredTarget != nil { return .safariArchiveChanged }
         if crossVolumeRestore?.publishedFile(for: original) != nil { return .finishCrossVolumeRestore }
         if crossVolumeRestore?.trashCleanupStarted == true { return .crossVolumeDestinationChanged }
         let held = crossVolumeRestore?.heldFile(for: trashed)
@@ -178,6 +187,16 @@ struct RemovalEntry: Codable, Identifiable {
     }
 
     var completedFileRestoration: RemovalTarget? {
+        guard safariRegistrationMatchesArchive else { return nil }
+        if legacySafariRegistration != nil, let restoredTarget {
+            // A verified file checkpoint lets registration resume after the source volume is unmounted.
+            if let crossVolumeRestore {
+                return crossVolumeRestore.publishedFile(for: original) == restoredTarget ? restoredTarget : nil
+            }
+            guard original == restoredTarget, trashed?.identity == restoredTarget.identity,
+                  restoredTarget.isCurrent else { return nil }
+            return restoredTarget
+        }
         if let crossVolumeRestore, let original, let trashed {
             return crossVolumeRestore.completedFile(original: original, trashed: trashed)
         }
@@ -186,14 +205,25 @@ struct RemovalEntry: Codable, Identifiable {
         return original
     }
 
+    private var safariRegistrationMatchesArchive: Bool {
+        guard let registration = legacySafariRegistration else { return true }
+        guard let url = original?.url, url.lastPathComponent == registration.archiveFilename else { return false }
+        return url.path.hasPrefix(registration.registryURL.deletingLastPathComponent().path + "/")
+    }
+
+    fileprivate var verifiedRestoration: RemovalTarget? {
+        guard let target = completedFileRestoration, legacySafariRegistration?.isRestored != false else { return nil }
+        return target
+    }
+
     var revealedRestoration: URL? {
-        guard let target = restored ? (restoredTarget ?? original) : completedFileRestoration,
+        guard let target = restored ? (restoredTarget ?? original) : verifiedRestoration,
               target.isCurrent else { return nil }
         return target.url
     }
 
     @discardableResult
-    func restore(using dock: DockPreferences) throws -> RemovalTarget? {
+    fileprivate func restore(using dock: DockPreferences) throws -> RemovalTarget? {
         let state = status(using: dock)
         if let dockRemoval {
             guard state == .dockRemoved else { throw state }
@@ -321,21 +351,29 @@ struct RemovalHistory {
     }
 
     func load() throws -> [RemovalEntry] {
-        let observed = try read().map(Self.recognizeRestoration)
-        guard observed.contains(where: { $0.restored && $0.crossVolumeRestore != nil }) else { return observed }
+        let archived = try read()
+        let observed = archived.map(Self.recognizeRestoration)
+        guard zip(archived, observed).contains(where: { stored, recognized in
+            recognized.restored && (stored.crossVolumeRestore != nil ||
+                                    (!stored.restored && stored.legacySafariRegistration != nil))
+        }) else { return observed }
         // The history can still display a verified result when another writer owns the lock.
         return (try? withArchiveLock {
             var entries = try read()
             var completed: [CrossVolumeRestoration] = []
+            var changed = false
             for index in entries.indices {
-                guard let receipt = entries[index].crossVolumeRestore else { continue }
+                let receipt = entries[index].crossVolumeRestore
+                guard receipt != nil || (!entries[index].restored && entries[index].legacySafariRegistration != nil)
+                else { continue }
                 let recognized = Self.recognizeRestoration(entries[index])
                 guard recognized.restored else { continue }
                 entries[index] = recognized
                 entries[index].crossVolumeRestore = nil
-                completed.append(receipt)
+                if let receipt { completed.append(receipt) }
+                changed = true
             }
-            if !completed.isEmpty {
+            if changed {
                 try write(entries)
                 for receipt in completed { receipt.removeEmptyStages() }
             }
@@ -345,7 +383,7 @@ struct RemovalHistory {
 
     private static func recognizeRestoration(_ archived: RemovalEntry) -> RemovalEntry {
         guard !archived.restored, archived.permanent != true, archived.dockRemoval == nil,
-              let target = archived.completedFileRestoration else { return archived }
+              let target = archived.verifiedRestoration else { return archived }
         var entry = archived
         entry.restored = true
         entry.restoredTarget = target
@@ -377,6 +415,10 @@ struct RemovalHistory {
             }
             for entry in restoredEntries {
                 guard let index = indices[entry.id] else { continue }
+                if entries[index].legacySafariRegistration != nil {
+                    entries[index] = Self.recognizeRestoration(entries[index])
+                    continue
+                }
                 entries[index].restored = true
                 if entries[index].restoredTarget == nil { entries[index].restoredTarget = entry.restoredTarget }
                 entries[index].crossVolumeRestore = nil
@@ -398,7 +440,8 @@ struct RemovalHistory {
     }
 
     func restore(_ entry: RemovalEntry, using dock: DockPreferences) throws -> RemovalTarget? {
-        if entry.crossVolumeRestore == nil, entry.original?.parentIdentity.device == entry.trashed?.identity.device {
+        if entry.legacySafariRegistration == nil,
+           entry.crossVolumeRestore == nil, entry.original?.parentIdentity.device == entry.trashed?.identity.device {
             if entry.status(using: dock) == .restored { return entry.restoredTarget ?? entry.completedFileRestoration }
             do { return try entry.restore(using: dock) }
             catch CrossVolumeRestoration.CopyRequired.crossVolume { }
@@ -409,10 +452,49 @@ struct RemovalHistory {
             guard let index = entries.firstIndex(where: { $0.id == entry.id }) else { throw CocoaError(.fileNoSuchFile) }
             let current = entries[index]
             if current.restored { return current.restoredTarget ?? current.completedFileRestoration }
-            let target = try CrossVolumeRestoration.restore(current, using: dock) { receipt in
-                entries[index].crossVolumeRestore = receipt
+            func restoreAcrossVolumes() throws -> RemovalTarget {
+                try CrossVolumeRestoration.restore(current, using: dock) { receipt in
+                    entries[index].crossVolumeRestore = receipt
+                    try write(entries)
+                }
+            }
+            guard let registration = current.legacySafariRegistration else { return try restoreAcrossVolumes() }
+            guard current.dockRemoval == nil, current.original != nil, current.trashed != nil else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            let state = current.status(using: dock)
+            guard state.isRestorable || state == .restored else { throw state }
+            try registration.validateRestore()
+
+            let target: RemovalTarget
+            if let completed = current.completedFileRestoration {
+                target = completed
+            } else if current.crossVolumeRestore == nil,
+                      current.original?.parentIdentity.device == current.trashed?.identity.device {
+                do {
+                    guard let moved = try current.restore(using: dock) else { throw CocoaError(.fileReadCorruptFile) }
+                    target = moved
+                } catch CrossVolumeRestoration.CopyRequired.crossVolume {
+                    target = try restoreAcrossVolumes()
+                }
+            } else {
+                target = try restoreAcrossVolumes()
+            }
+
+            guard entries[index].completedFileRestoration == target else { throw RestoreStatus.safariArchiveChanged }
+            if entries[index].restoredTarget == nil {
+                entries[index].restoredTarget = target
                 try write(entries)
             }
+            guard target.isCurrent else { throw RestoreStatus.safariArchiveChanged }
+            try registration.restore()
+            guard target.isCurrent else { throw RestoreStatus.safariArchiveChanged }
+            guard registration.isRestored else { throw RestoreStatus.finishSafariRegistrationRestore }
+            let receipt = entries[index].crossVolumeRestore
+            entries[index].restored = true
+            entries[index].crossVolumeRestore = nil
+            try write(entries)
+            receipt?.removeEmptyStages()
             return target
         }
     }

@@ -38,6 +38,8 @@ build/update-appcast-tests
 
 后台助手回归需要 macOS 图形登录会话。测试使用专用登录项和临时 HFS+ 测试卷，验证系统启动助手、检测新移入废纸篓的应用、通过 Launch Services 交接检查请求，以及注销登录项后助手退出。恢复回归分别使用临时 APFS 和 HFS+ 测试卷。启动项回归只注册专用夹具。
 
+浏览器扩展回归在临时 HFS+ 测试卷上验证旧版 Safari 扩展文件和注册条目的移除、重试及恢复。
+
 Swift 应用源代码位于 `swift/AppCleanerReplica/Sources/`。启动项使用的 macOS 互操作代码位于 `swift/AppCleanerReplica/Native/`。
 
 后续功能、修复和维护统一在 Swift 原生版进行。

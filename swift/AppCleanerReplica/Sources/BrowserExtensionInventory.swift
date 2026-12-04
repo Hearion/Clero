@@ -2,19 +2,31 @@ import Foundation
 import CoreFoundation
 import Darwin
 
-struct LegacySafariRegistry: Hashable {
+struct LegacySafariRegistry: Hashable, Sendable {
     let target: RemovalTarget
     let data: Data
 
     var isCurrent: Bool {
-        target.isCurrent && (try? Data(contentsOf: target.url)) == data && target.isCurrent
+        (try? LegacySafariRegistration.readContents(of: target)) == data
     }
 }
 
-struct LegacySafariRemoval: Hashable {
+struct LegacySafariRemoval: Hashable, Sendable {
     let registry: LegacySafariRegistry
+    let registration: LegacySafariRegistration
+    let archive: RemovalTarget
     let cache: RemovalTarget?
     let cacheSize: Int64
+
+    var files: [RemovalTarget] { [archive] + (cache.map { [$0] } ?? []) }
+
+    var filesAreAbsent: Bool {
+        files.allSatisfy { target in
+            guard target.hasSameParent else { return false }
+            var info = stat()
+            return lstat(target.url.path, &info) != 0 && errno == ENOENT
+        }
+    }
 }
 
 extension Scanner {
@@ -152,8 +164,7 @@ extension Scanner {
     private func legacySafariExtensions(in home: URL) -> [ExtensionRecord] {
         let root = home.appendingPathComponent("Library/Safari/Extensions")
         guard let registry = RemovalTarget(root.appendingPathComponent("Extensions.plist")),
-              !registry.identity.isDirectory,
-              let data = try? Data(contentsOf: registry.url), registry.isCurrent,
+              let data = try? LegacySafariRegistration.readContents(of: registry),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               let installed = plist["Installed Extensions"] as? [Any],
               let archives = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return [] }
@@ -177,6 +188,19 @@ extension Scanner {
             legacySafariCacheName($0).lowercased()
         }
         let archivesByName = Dictionary(grouping: candidates) { $0.url.lastPathComponent.lowercased() }
+        let bundleClaims = Dictionary(grouping: entries.compactMap {
+            extensionName($0["Bundle Identifier"])?.lowercased()
+        }, by: { $0 })
+        let registrations = installed.enumerated().reduce(into: [String: LegacySafariRegistration]()) { registrations, pair in
+            let (index, value) = pair
+            guard let entry = value as? [String: Any], let filename = entry["Archive File Name"] as? String,
+                  let identifier = extensionName(entry["Bundle Identifier"]),
+                  bundleClaims[identifier.lowercased()]?.count == 1,
+                  cacheClaims[legacySafariCacheName(filename).lowercased()]?.count == 1,
+                  let registration = LegacySafariRegistration(registry: registry, entry: entry, index: index)
+            else { return }
+            registrations[filename] = registration
+        }
         let snapshot = LegacySafariRegistry(target: registry, data: data)
         let browser = ExtensionRecord.Browser(product: .safari, context: "")
         return candidates.map { archive in
@@ -186,14 +210,15 @@ extension Scanner {
             let cache = RemovalTarget(symbolicLinkAt: cacheURL) ?? RemovalTarget(cacheURL)
             let cacheSize = cache.map { $0.identity.isSymbolicLink ? 0 : allocatedSize($0.url) } ?? 0
             let archiveSize = archive.identity.isSymbolicLink ? 0 : allocatedSize(archive.url)
-            let canRemove = cacheClaims[cacheName.lowercased()]?.count == 1
-                && archivesByName[filename.lowercased()]?.count == 1
+            let canRemove = archivesByName[filename.lowercased()]?.count == 1
                 && (cache != nil || legacySafariCacheIsAbsent(cacheURL))
+            let removal = canRemove ? registrations[filename].map { registration in
+                LegacySafariRemoval(registry: snapshot, registration: registration, archive: archive,
+                                    cache: cache, cacheSize: cacheSize)
+            } : nil
             return ExtensionRecord(name: archive.url.deletingPathExtension().lastPathComponent,
                                    path: archive.url, kind: .browser, size: archiveSize + cacheSize, browser: browser,
-                                   removable: canRemove, removalTarget: canRemove ? archive : nil,
-                                   legacySafariRemoval: canRemove ? LegacySafariRemoval(registry: snapshot, cache: cache,
-                                                                                       cacheSize: cacheSize) : nil)
+                                   removable: removal != nil, removalTarget: removal?.archive, legacySafariRemoval: removal)
         }
     }
 

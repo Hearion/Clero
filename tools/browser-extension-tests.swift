@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 @main
@@ -29,14 +30,15 @@ struct BrowserExtensionTests {
         }
         try fm.createSymbolicLink(at: linkedArchive, withDestinationURL: unregistered)
         try fm.createSymbolicLink(at: linkedCache, withDestinationURL: orphanCache)
-        let plist: [String: Any] = ["Installed Extensions": [
+        let originalEntries: [[String: Any]] = [
             ["Archive File Name": "WithCache.safariextz", "Bundle Identifier": "org.clero.fixture.with-cache"],
             ["Archive File Name": "WithoutCache.safariextz", "Bundle Identifier": "org.clero.fixture.without-cache", "Enabled": false],
             ["Archive File Name": "NoBundleID.safariextz"],
             ["Archive File Name": "NoArchive.safariextz", "Bundle Identifier": "org.clero.fixture.no-archive"],
             ["Archive File Name": "LinkedArchive.safariextz", "Bundle Identifier": "org.clero.fixture.linked-archive"],
             ["Archive File Name": "NestedArchive.safariextz", "Bundle Identifier": "org.clero.fixture.nested"],
-        ]]
+        ]
+        let plist: [String: Any] = ["Installed Extensions": originalEntries, "Unrelated Safari setting": ["version": 1]]
         let registry = archives.appendingPathComponent("Extensions.plist")
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
         try data.write(to: registry)
@@ -72,6 +74,15 @@ struct BrowserExtensionTests {
         try require(ambiguous.count == 2 && ambiguous.allSatisfy { !$0.removable },
                     "ambiguous archives were offered for removal")
         try fm.removeItem(at: duplicate)
+
+        var duplicateIdentifier = plist
+        duplicateIdentifier["Installed Extensions"] = originalEntries + [
+            ["Archive File Name": "Different.safariextz", "Bundle Identifier": "org.clero.fixture.with-cache"]
+        ]
+        try writeRegistry(duplicateIdentifier, at: registry)
+        try require(scanner.safariExtensions(in: [host]).first { $0.path == withCache }?.removable == false,
+                    "a shared registration identifier was offered for removal")
+        try data.write(to: registry)
 
         // Use a volatile preference and private history to exercise the production
         // confirmation path with fixture files and without invoking the macOS Trash.
@@ -160,10 +171,7 @@ struct BrowserExtensionTests {
         try require(store.showRemove && Set(store.removalPreview.map(\.path)) == expectedRemoval,
                     "batch extension action did not preview exactly the selected parts")
         store.confirmPreview()
-        let deadline = ContinuousClock.now + .seconds(5)
-        while store.removalProgress != nil && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(25))
-        }
+        try await waitForRemoval(store)
         try require(store.removalProgress == nil && store.removalFailures.isEmpty, "fixture removal failed")
         let recorded = try history.load()
         try require(recorded.count == expectedRemoval.count
@@ -172,17 +180,104 @@ struct BrowserExtensionTests {
                     "the history did not record each removed part and its own size")
         try require(expectedRemoval.allSatisfy { !fm.fileExists(atPath: $0) }
                     && fm.fileExists(atPath: unregistered.path) && fm.fileExists(atPath: orphanCache.path)
-                    && fm.fileExists(atPath: nestedArchive.path)
-                    && (try? Data(contentsOf: registry)) == data,
-                    "the removal touched a link destination, unselected fixture or the registry")
+                    && fm.fileExists(atPath: nestedArchive.path),
+                    "the removal touched a link destination or unselected fixture")
+        let remainingEntries = [originalEntries[2], originalEntries[3], originalEntries[5]]
+        var remainingRegistry = plist
+        remainingRegistry["Installed Extensions"] = remainingEntries
+        try require(try NSDictionary(dictionary: readRegistry(registry)).isEqual(to: remainingRegistry),
+                    "batch removal did not preserve the exact unrelated registry values and entry order")
         try require(scanner.safariExtensions(in: [host]).filter { $0.browser?.isLegacySafariArchive == true }
             .map(\.path.path) == [nestedArchive.path], "the rescan retained removed archives")
-        print("PASS row preview and batch confirmation removed only selected archive/cache paths, with per-file history")
+        print("PASS batch removal cleared exactly the selected registry entries and archive/cache paths")
+
+        preferences.removal = .trash
+        UserDefaults.standard.setVolatileDomain([OrganizerPreferences.key: try JSONEncoder().encode(preferences)],
+                                                 forName: UserDefaults.argumentDomain)
+        let trashStore = AppStore(history: history)
+        try require(trashStore.preferences.removal == .trash && !trashStore.preferences.watchesTrash,
+                    "Trash fixture preferences were not isolated")
+        let volume = home.deletingLastPathComponent()
+        try require(try volume.resourceValues(forKeys: [.volumeURLKey]).volume?.resolvingSymlinksInPath().path == volume.path,
+                    "the Trash fixture is not on its own mounted volume")
+        trashStore.extensions = scanner.safariExtensions(in: [host])
+        trashStore.tab = .extensions
+        guard let trashExtension = trashStore.extensions.first(where: { $0.path == nestedArchive }) else {
+            throw TestFailure("missing Trash fixture extension")
+        }
+        trashStore.removeExtension(trashExtension)
+        try require(chflags(registry.path, UInt32(UF_IMMUTABLE)) == 0, "could not lock the fixture registry")
+        defer { _ = chflags(registry.path, 0) }
+        trashStore.confirmPreview()
+        try await waitForRemoval(trashStore)
+        let trashRecords = try history.load().filter { $0.permanent != true }
+        guard trashRecords.count == 1, let entry = trashRecords.first, let trashed = entry.trashed,
+              trashed.url.path.hasPrefix(volume.path + "/"), trashed.isCurrent, entry.legacySafariRegistration != nil
+        else { throw TestFailure("the archive and its registration did not reach isolated history and Trash") }
+        try require(!fm.fileExists(atPath: nestedArchive.path) && trashStore.canRetryRemoval && !trashStore.removalFailures.isEmpty
+                    && (try NSDictionary(dictionary: readRegistry(registry)).isEqual(to: remainingRegistry)),
+                    "a registry write failure did not preserve a retry after recording the file move")
+        try require(chflags(registry.path, 0) == 0, "could not unlock the fixture registry")
+        trashStore.retryRemoval()
+        try await waitForRemoval(trashStore)
+        try require(trashStore.removalFailures.isEmpty && !trashStore.canRetryRemoval && trashed.isCurrent,
+                    "retry did not finish the registry update without moving the file again")
+        var editedRegistry = remainingRegistry
+        editedRegistry["Installed Extensions"] = Array(remainingEntries.dropLast())
+        try require(try NSDictionary(dictionary: readRegistry(registry)).isEqual(to: editedRegistry),
+                    "retry removed the wrong registration")
+        print("PASS registry-only retry completed after the archive was already in Trash")
+
+        let newerEntry: [String: Any] = ["Archive File Name": "Newer.safariextz", "Bundle Identifier": "org.clero.fixture.newer"]
+        editedRegistry["Installed Extensions"] = Array(remainingEntries.dropLast()) + [newerEntry]
+        editedRegistry["Unrelated Safari setting"] = ["version": 2]
+        try writeRegistry(editedRegistry, at: registry, options: .atomic)
+        trashStore.showRemove = false
+        trashStore.tab = .history
+        trashStore.selectedHistory = [entry.id]
+        trashStore.previewRestore()
+        try require(trashStore.showRemove && trashStore.restoring, "the archive was unavailable in recovery history")
+        trashStore.confirmPreview()
+        try await waitForRemoval(trashStore)
+        let recoveredRegistry = try readRegistry(registry)
+        let recoveredEntries = (recoveredRegistry["Installed Extensions"] as? [[String: Any]]) ?? []
+        try require(trashStore.removalFailures.isEmpty && fm.fileExists(atPath: nestedArchive.path) && !trashed.isCurrent
+                    && (try history.load().first(where: { $0.id == entry.id })?.restored) == true
+                    && recoveredEntries.count == 4
+                    && recoveredEntries.contains { NSDictionary(dictionary: $0).isEqual(to: originalEntries[5]) }
+                    && recoveredEntries.filter { ($0["Bundle Identifier"] as? String) != "org.clero.fixture.nested" }
+                        .elementsEqual(Array(remainingEntries.dropLast()) + [newerEntry], by: {
+                            NSDictionary(dictionary: $0).isEqual(to: $1)
+                        })
+                    && (recoveredRegistry["Unrelated Safari setting"] as? [String: Int]) == ["version": 2],
+                    "history did not restore the exact registration alongside Safari's newer settings and entry")
+        print("PASS archive restoration merged its registration into an atomically replaced registry")
 
         try FileManager.default.removeItem(at: registry)
         try require(scanner.safariExtensions(in: [host]).map(\.name) == ["Modern Web Extension"],
                     "an archive was listed without the registry")
         print("PASS modern Safari extension and missing legacy registry")
+    }
+
+    @MainActor
+    static func waitForRemoval(_ store: AppStore) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while store.removalProgress != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try require(store.removalProgress == nil, "the fixture operation did not finish")
+    }
+
+    static func readRegistry(_ url: URL) throws -> [String: Any] {
+        var format = PropertyListSerialization.PropertyListFormat.xml
+        guard let registry = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: &format) as? [String: Any],
+              format == .binary else { throw TestFailure("the fixture registry was invalid or changed format") }
+        return registry
+    }
+
+    static func writeRegistry(_ plist: [String: Any], at url: URL, options: Data.WritingOptions = []) throws {
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+        try data.write(to: url, options: options)
     }
 
     static func safariHost(in home: URL) throws -> AppRecord {
