@@ -30,17 +30,18 @@ struct LegacySafariRemoval: Hashable, Sendable {
 }
 
 extension Scanner {
-    func chromeExtensions(in home: URL) -> [ExtensionRecord] {
+    func chromeExtensions(in home: URL, onScanError: ((URL, Error) -> Void)? = nil) -> [ExtensionRecord] {
         let root = home.appendingPathComponent("Library/Application Support/Google/Chrome")
-        let fm = FileManager.default
-        guard FileIdentity(root)?.isDirectory == true else { return [] }
-        let profiles = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [], options: [.skipsHiddenFiles])) ?? []
+        guard FileIdentity.hasDirectPath(root),
+              let profiles = scanDirectoryContents(at: root, options: .skipsHiddenFiles, onScanError: onScanError),
+              FileIdentity(root)?.isDirectory == true else { return [] }
         var items: [ExtensionRecord] = []
         for profile in profiles {
             guard let profileTarget = RemovalTarget(profile), profileTarget.identity.isDirectory else { continue }
             let extensions = profile.appendingPathComponent("Extensions")
             guard FileIdentity(extensions)?.isDirectory == true else { continue }
-            let folders = (try? fm.contentsOfDirectory(at: extensions, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+            let folders = scanDirectoryContents(at: extensions, keys: [.isDirectoryKey], options: .skipsHiddenFiles,
+                                                onScanError: onScanError) ?? []
             if folders.isEmpty { continue }
             let preferences = ["Secure Preferences", "Preferences"].compactMap { name in
                 (chromiumJSON(at: profile.appendingPathComponent(name))["extensions"] as? [String: Any])?["settings"] as? [String: [String: Any]]
@@ -69,24 +70,24 @@ extension Scanner {
         return items
     }
 
-    func operaExtensions(in home: URL) -> [ExtensionRecord] {
+    func operaExtensions(in home: URL, onScanError: ((URL, Error) -> Void)? = nil) -> [ExtensionRecord] {
         let product = ExtensionRecord.Browser.Product.opera
         let profile = home.appendingPathComponent("Library/Application Support/\(product.bundleID)")
         let root = profile.appendingPathComponent("Extensions")
-        let fm = FileManager.default
         let directoryKeys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
         func isDirectory(_ url: URL) -> Bool {
             guard let values = try? url.resourceValues(forKeys: directoryKeys) else { return false }
             return values.isDirectory == true && values.isSymbolicLink == false
         }
-        guard isDirectory(profile), isDirectory(root),
-              let folders = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(directoryKeys),
-                                                        options: [.skipsHiddenFiles]) else { return [] }
+        guard FileIdentity.hasDirectPath(root),
+              let folders = scanDirectoryContents(at: root, keys: Array(directoryKeys), options: .skipsHiddenFiles,
+                                                  onScanError: onScanError),
+              isDirectory(profile), isDirectory(root) else { return [] }
         return folders.compactMap { folder in
             let id = folder.lastPathComponent
             guard isChromiumExtensionID(id), isDirectory(folder),
-                  let versions = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(directoryKeys),
-                                                             options: [.skipsHiddenFiles]) else { return nil }
+                  let versions = scanDirectoryContents(at: folder, keys: Array(directoryKeys), options: .skipsHiddenFiles,
+                                                       onScanError: onScanError) else { return nil }
             let newestFirst = versions.sorted { $0.lastPathComponent.compare($1.lastPathComponent, options: .numeric) == .orderedDescending }
             for version in newestFirst where isDirectory(version) {
                 let manifest = version.appendingPathComponent("manifest.json")
@@ -101,11 +102,11 @@ extension Scanner {
         }
     }
 
-    func firefoxExtensions(in home: URL) -> [ExtensionRecord] {
+    func firefoxExtensions(in home: URL, onScanError: ((URL, Error) -> Void)? = nil) -> [ExtensionRecord] {
         let root = home.appendingPathComponent("Library/Application Support/Firefox")
         guard let page = URL(string: "about:addons") else { return [] }
 
-        return firefoxProfiles(in: root).flatMap { profile in
+        return firefoxProfiles(in: root, onScanError: onScanError).flatMap { profile in
             let path = profile.target.url
             let cached = firefoxAddons(path.appendingPathComponent("addons.json"))
             let installed = firefoxAddons(path.appendingPathComponent("extensions.json"))
@@ -133,7 +134,7 @@ extension Scanner {
         }
     }
 
-    func safariExtensions(in apps: [AppRecord]) -> [ExtensionRecord] {
+    func safariExtensions(in apps: [AppRecord], onScanError: ((URL, Error) -> Void)? = nil) -> [ExtensionRecord] {
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
         let bundled = apps.flatMap { app in
@@ -141,8 +142,8 @@ extension Scanner {
                 let appPath = installation.path
                 let folder = appPath.appendingPathComponent("Contents/PlugIns")
                 guard folder.resolvingSymlinksInPath().path == folder.path,
-                      let entries = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys),
-                                                               options: [.skipsHiddenFiles]) else { return [] }
+                      let entries = scanDirectoryContents(at: folder, keys: Array(keys), options: .skipsHiddenFiles,
+                                                          onScanError: onScanError) else { return [] }
                 let appName = appPath == app.path ? app.name
                     : localizedAppName(appPath) ?? appPath.deletingPathExtension().lastPathComponent
                 let browser = ExtensionRecord.Browser(product: .safari, context: appName, containingApp: appPath)
@@ -158,16 +159,27 @@ extension Scanner {
                 }
             }
         }
-        return bundled + legacySafariExtensions(in: fm.homeDirectoryForCurrentUser)
+        return bundled + legacySafariExtensions(in: fm.homeDirectoryForCurrentUser, onScanError: onScanError)
     }
 
-    private func legacySafariExtensions(in home: URL) -> [ExtensionRecord] {
+    private func legacySafariExtensions(in home: URL, onScanError: ((URL, Error) -> Void)?) -> [ExtensionRecord] {
         let root = home.appendingPathComponent("Library/Safari/Extensions")
-        guard let registry = RemovalTarget(root.appendingPathComponent("Extensions.plist")),
-              let data = try? LegacySafariRegistration.readContents(of: registry),
-              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+        guard let registry = RemovalTarget(root.appendingPathComponent("Extensions.plist")) else {
+            if onScanError != nil && FileIdentity.hasDirectPath(root) {
+                _ = scanDirectoryContents(at: root, onScanError: onScanError)
+            }
+            return []
+        }
+        let data: Data
+        do { data = try LegacySafariRegistration.readContents(of: registry) }
+        catch {
+            onScanError?(root, error)
+            return []
+        }
+        guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               let installed = plist["Installed Extensions"] as? [Any],
-              let archives = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return [] }
+              let archives = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil,
+                                                              errorHandler: scanErrorHandler(onScanError)) else { return [] }
         let entries = installed.compactMap { $0 as? [String: Any] }
         let registered = Set(entries.compactMap { entry -> String? in
             guard extensionName(entry["Bundle Identifier"]) != nil else { return nil }
@@ -232,9 +244,14 @@ extension Scanner {
         return lstat(url.path, &info) != 0 && errno == ENOENT
     }
 
-    private func firefoxProfiles(in root: URL) -> [(name: String, target: RemovalTarget)] {
+    private func firefoxProfiles(in root: URL, onScanError: ((URL, Error) -> Void)?) -> [(name: String, target: RemovalTarget)] {
         let file = root.appendingPathComponent("profiles.ini")
-        guard let contents = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        let contents: String
+        do { contents = try String(contentsOf: file, encoding: .utf8) }
+        catch {
+            onScanError?(root, error)
+            return []
+        }
         var profiles: [[String: String]] = []
         var isProfile = false
         for line in contents.components(separatedBy: .newlines) {

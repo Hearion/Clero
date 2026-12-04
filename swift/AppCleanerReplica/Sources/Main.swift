@@ -500,6 +500,7 @@ final class Scanner {
     }
 
     func applications(extraLocations: [String] = [], dock: DockPreferences = .standard,
+                      onScanError: ((URL, Error) -> Void)? = nil,
                       onBrokenAliases: (([DepRecord]) -> Void)? = nil) -> [AppRecord] {
         var discovered: [AppRecord] = []
         var seen = Set<String>()
@@ -514,12 +515,13 @@ final class Scanner {
         }
         for folder in OrganizerScanLocations.builtIn + OrganizerScanLocations.automaticAppRoots {
             candidates += bundleCandidates(in: OrganizerScanLocations.expand(folder), extensions: ["app"], depth: 3,
-                                           appLinks: true, onAlias: recordAlias)
+                                           appLinks: true, onScanError: onScanError, onAlias: recordAlias)
         }
         for folder in extraLocations {
-            candidates += bundleCandidates(in: folder, extensions: ["app"], appLinks: true, onAlias: recordAlias)
+            candidates += bundleCandidates(in: folder, extensions: ["app"], appLinks: true,
+                                           onScanError: onScanError, onAlias: recordAlias)
         }
-        scanDesktopAliases(in: home, found: recordAlias)
+        scanDesktopAliases(in: home, onScanError: onScanError, found: recordAlias)
         let indexRoots = OrganizerScanLocations.applicationIndexRoots.map {
             URL(fileURLWithPath: OrganizerScanLocations.expand($0), isDirectory: true)
         }
@@ -568,7 +570,7 @@ final class Scanner {
             result.append(app)
         }
         let bundleIDs = Set(result.map { $0.bundleID.lowercased() })
-        let serviceFiles = indexServiceFiles()
+        let serviceFiles = indexServiceFiles(onScanError: onScanError)
         let dockPaths = dock.applicationPaths()
         let groupRoot = home.appendingPathComponent("Library/Group Containers", isDirectory: true)
         let receipts = PackageReceiptInventory()
@@ -843,13 +845,15 @@ final class Scanner {
     }
 
     private func bundleCandidates(in folder: String, extensions: Set<String>, depth: Int? = nil,
-                                  appLinks: Bool = false, onAlias: ((URL, FinderAlias.Resolution) -> Void)? = nil) -> [URL] {
+                                  appLinks: Bool = false, onScanError: ((URL, Error) -> Void)? = nil,
+                                  onAlias: ((URL, FinderAlias.Resolution) -> Void)? = nil) -> [URL] {
         let root = URL(fileURLWithPath: folder, isDirectory: true)
         var keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
         if appLinks { keys.insert(.isAliasFileKey) }
         guard !appLinks || !isOnReadOnlyMountedVolume(root.resolvingSymlinksInPath()),
               let files = fm.enumerator(at: root, includingPropertiesForKeys: Array(keys),
-                                       options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [] }
+                                       options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                                       errorHandler: scanErrorHandler(onScanError)) else { return [] }
         var bundles: [URL] = []
         for case let url as URL in files {
             if appLinks && Self.isNonInstallationFolder(url.lastPathComponent) {
@@ -875,10 +879,31 @@ final class Scanner {
         return bundles
     }
 
-    private func scanDesktopAliases(in home: URL, found: (URL, FinderAlias.Resolution) -> Void) {
+    func scanDirectoryContents(at url: URL, keys: [URLResourceKey]? = nil,
+                               options: FileManager.DirectoryEnumerationOptions = [],
+                               onScanError: ((URL, Error) -> Void)?) -> [URL]? {
+        do { return try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: options) }
+        catch {
+            onScanError?(url, error)
+            return nil
+        }
+    }
+
+    func scanErrorHandler(_ report: ((URL, Error) -> Void)?) -> ((URL, Error) -> Bool)? {
+        report.map { report in
+            { url, error in
+                report(url, error)
+                return true
+            }
+        }
+    }
+
+    private func scanDesktopAliases(in home: URL, onScanError: ((URL, Error) -> Void)? = nil,
+                                    found: (URL, FinderAlias.Resolution) -> Void) {
         let desktop = home.appendingPathComponent("Desktop", isDirectory: true).resolvingSymlinksInPath()
         let keys: Set<URLResourceKey> = [.isAliasFileKey, .isSymbolicLinkKey]
-        guard let files = try? fm.contentsOfDirectory(at: desktop, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles) else { return }
+        guard let files = scanDirectoryContents(at: desktop, keys: Array(keys), options: .skipsHiddenFiles,
+                                                onScanError: onScanError) else { return }
         for file in files {
             guard let values = try? file.resourceValues(forKeys: keys),
                   values.isAliasFile == true || values.isSymbolicLink == true else { continue }
@@ -1079,13 +1104,13 @@ final class Scanner {
         }
     }
 
-    private func indexServiceFiles() -> ServiceFileIndex {
+    private func indexServiceFiles(onScanError: ((URL, Error) -> Void)? = nil) -> ServiceFileIndex {
         var index = ServiceFileIndex()
         let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isRegularFileKey]
         for (path, kind) in serviceRoots + darwinServiceRoots() {
             let root = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
             let isDarwinTemp = root.lastPathComponent == "T" && root.path.hasPrefix("/private/var/folders/")
-            guard let children = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys)) else { continue }
+            guard let children = scanDirectoryContents(at: root, keys: Array(keys), onScanError: onScanError) else { continue }
             for file in children {
                 guard let values = try? file.resourceValues(forKeys: keys), values.isSymbolicLink == false else { continue }
                 let id = serviceIdentifier(file, in: root)
@@ -1316,7 +1341,7 @@ final class Scanner {
         } || hasRegisteredApplication(withIdentifier: id, excluding: paths)
     }
 
-    func orphanedFiles(apps: [AppRecord]) -> [DepRecord] {
+    func orphanedFiles(apps: [AppRecord], onScanError: ((URL, Error) -> Void)? = nil) -> [DepRecord] {
         let ids = Set(apps.map { $0.bundleID.lowercased() }.filter { !$0.isEmpty })
         let owned = apps.flatMap { $0.installations.map(\.path) + $0.dependencies.map(\.path) }
         let claimedPaths = Set(owned.map(\.path))
@@ -1377,7 +1402,7 @@ final class Scanner {
         for (path, kind) in roots {
             let root = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
             guard FileIdentity.hasDirectPath(root),
-                  let files = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys)) else { continue }
+                  let files = scanDirectoryContents(at: root, keys: Array(keys), onScanError: onScanError) else { continue }
             let isDarwinCache = kind == "系统缓存"
             let isDarwinTemp = kind == "临时文件"
             let category = isDarwinCache || isDarwinTemp ? "缓存" : kind
@@ -1451,14 +1476,14 @@ final class Scanner {
     ]
 
     func extensions(apps: [AppRecord], extraLocations: [String] = [],
-                    searchSystemFolders: Bool = false) -> [ExtensionRecord] {
+                    searchSystemFolders: Bool = false, onScanError: ((URL, Error) -> Void)? = nil) -> [ExtensionRecord] {
         let home = fm.homeDirectoryForCurrentUser
-        var out = chromeExtensions(in: home)
-        out += firefoxExtensions(in: home)
-        out += operaExtensions(in: home)
-        out += safariExtensions(in: apps)
+        var out = chromeExtensions(in: home, onScanError: onScanError)
+        out += firefoxExtensions(in: home, onScanError: onScanError)
+        out += operaExtensions(in: home, onScanError: onScanError)
+        out += safariExtensions(in: apps, onScanError: onScanError)
         out += localExtensions(in: home.appendingPathComponent("Library"), systemLibrary: URL(fileURLWithPath: "/Library"),
-                               searchSystemFolders: searchSystemFolders)
+                               searchSystemFolders: searchSystemFolders, onScanError: onScanError)
         let locations = Self.pluginLocations + Self.importerLocations
         let types = Dictionary(uniqueKeysWithValues: locations.flatMap { _, suffixes, kind in
             suffixes.map { ($0, kind) }
@@ -1466,7 +1491,7 @@ final class Scanner {
         let pluginKinds = Set(Self.pluginLocations.map { $0.2 })
         var existingExtensions = Set(out.map(\.id))
         for folder in extraLocations {
-            for candidate in bundleCandidates(in: folder, extensions: Set(types.keys)) {
+            for candidate in bundleCandidates(in: folder, extensions: Set(types.keys), onScanError: onScanError) {
                 let path = candidate.resolvingSymlinksInPath()
                 guard let kind = types[path.pathExtension.lowercased()],
                       existingExtensions.insert(path.path).inserted else { continue }
@@ -1479,7 +1504,8 @@ final class Scanner {
                 }
             }
         }
-        out += installers(in: home, extraLocations: extraLocations, searchStartupVolume: searchSystemFolders)
+        out += installers(in: home, extraLocations: extraLocations, searchStartupVolume: searchSystemFolders,
+                          onScanError: onScanError)
         return out.map { item in
             var item = item
             if item.removable && item.removalTarget == nil { item.removalTarget = RemovalTarget(item.path) }
@@ -1487,19 +1513,24 @@ final class Scanner {
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    func localExtensions(in userLibrary: URL, systemLibrary: URL, searchSystemFolders: Bool) -> [ExtensionRecord] {
+    func localExtensions(in userLibrary: URL, systemLibrary: URL, searchSystemFolders: Bool,
+                         onScanError: ((URL, Error) -> Void)? = nil) -> [ExtensionRecord] {
         var items: [ExtensionRecord] = []
         for (folder, _, kind) in Self.pluginLocations {
-            items += localPlugins(in: userLibrary.appendingPathComponent(folder), kind: kind, enabled: true, removable: true)
-            items += localPlugins(in: userLibrary.appendingPathComponent(folder + " Disabled"), kind: kind, enabled: false, removable: true)
+            items += localPlugins(in: userLibrary.appendingPathComponent(folder), kind: kind, enabled: true, removable: true,
+                                  onScanError: onScanError)
+            items += localPlugins(in: userLibrary.appendingPathComponent(folder + " Disabled"), kind: kind, enabled: false, removable: true,
+                                  onScanError: onScanError)
             if searchSystemFolders {
-                items += localPlugins(in: systemLibrary.appendingPathComponent(folder), kind: kind, enabled: true, removable: false)
+                items += localPlugins(in: systemLibrary.appendingPathComponent(folder), kind: kind, enabled: true, removable: false,
+                                      onScanError: onScanError)
             }
         }
         for (library, removable) in [(userLibrary, true), (systemLibrary, false)] {
             for (folder, suffixes, kind) in Self.importerLocations {
                 let dir = library.appendingPathComponent(folder)
-                let children = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles])) ?? []
+                let children = scanDirectoryContents(at: dir, keys: [.isSymbolicLinkKey], options: .skipsHiddenFiles,
+                                                     onScanError: onScanError) ?? []
                 for url in children where suffixes.contains(url.pathExtension.lowercased()) {
                     guard (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else { continue }
                     let name = localizedAppName(url) ?? url.deletingPathExtension().lastPathComponent
@@ -1510,10 +1541,12 @@ final class Scanner {
         return items
     }
 
-    private func localPlugins(in root: URL, kind: ExtensionKind, enabled: Bool, removable: Bool) -> [ExtensionRecord] {
+    private func localPlugins(in root: URL, kind: ExtensionKind, enabled: Bool, removable: Bool,
+                              onScanError: ((URL, Error) -> Void)?) -> [ExtensionRecord] {
         guard let rootIdentity = FileIdentity(root), rootIdentity.isDirectory,
               let walker = fm.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-                                         options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [] }
+                                         options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                                         errorHandler: scanErrorHandler(onScanError)) else { return [] }
         let preferencePaneParent = kind == .preferencePane && enabled ? rootIdentity : nil
         var items: [ExtensionRecord] = []
         for case let url as URL in walker {
@@ -1544,14 +1577,16 @@ final class Scanner {
         return item
     }
 
-    private func installers(in home: URL, extraLocations: [String], searchStartupVolume: Bool) -> [ExtensionRecord] {
+    private func installers(in home: URL, extraLocations: [String], searchStartupVolume: Bool,
+                            onScanError: ((URL, Error) -> Void)?) -> [ExtensionRecord] {
         let formats: Set<String> = ["dmg", "pkg", "ipa"]
         let packages: Set<String> = ["app", "bundle", "dmg", "ipa", "mpkg", "pkg"]
         let configuredRoots = extraLocations.map { URL(fileURLWithPath: $0, isDirectory: true) }
             .filter { FileIdentity($0)?.isDirectory == true }
         let configured = configuredRoots.flatMap { root -> [URL] in
             guard let files = fm.enumerator(at: root, includingPropertiesForKeys: nil,
-                                            options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [] }
+                                            options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                                            errorHandler: scanErrorHandler(onScanError)) else { return [] }
             var candidates: [URL] = []
             for case let url as URL in files {
                 let format = url.pathExtension.lowercased()
@@ -1564,8 +1599,7 @@ final class Scanner {
             .flatMap { folder -> [URL] in
                 let root = home.appendingPathComponent(folder, isDirectory: true)
                 guard FileIdentity(root)?.isDirectory == true else { return [] }
-                return (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
-                                                    options: [.skipsHiddenFiles])) ?? []
+                return scanDirectoryContents(at: root, options: .skipsHiddenFiles, onScanError: onScanError) ?? []
             }
         let predicate = "kMDItemFSName == '*.pkg'c || kMDItemFSName == '*.dmg'c || kMDItemFSName == '*.ipa'c"
         let startup = URL(fileURLWithPath: "/", isDirectory: true)
@@ -1700,6 +1734,8 @@ final class AppStore: ObservableObject {
     @Published var progress: Double = 0
     @Published var scanText = "正在扫描…"
     @Published var showPreferences = false
+    @Published var preferencesSection: PreferencesSection = .general
+    @Published private(set) var scanAccess = ScanAccessReport()
     @Published var showAbout = false
     @Published var showLicense = false
     @Published var showTrialResults = false
@@ -2187,12 +2223,19 @@ final class AppStore: ObservableObject {
         let previousFocus = resetApplicationFocus ? nil : selectedApp
         scanning = true; progress = 0; scanText = "正在扫描应用程序…"
         DispatchQueue.global(qos: .userInitiated).async {
+            var access = ScanAccessReport()
+            access.inspect(locations.map { URL(fileURLWithPath: $0, isDirectory: true) }, for: .applications)
             var brokenAliases: [DepRecord] = []
-            let apps = Scanner.shared.applications(extraLocations: locations, dock: dock) { brokenAliases = $0 }
-            let remains = Scanner.shared.orphanedFiles(apps: apps) + brokenAliases
+            let apps = Scanner.shared.applications(extraLocations: locations, dock: dock,
+                                                    onScanError: { access.record($1, at: $0, for: .applications) },
+                                                    onBrokenAliases: { brokenAliases = $0 })
+            let remains = Scanner.shared.orphanedFiles(apps: apps) { access.record($1, at: $0, for: .remains) } + brokenAliases
             let startup = StartupInventory.read(apps: apps)
             let extensions = Scanner.shared.extensions(apps: apps, extraLocations: locations,
-                                                       searchSystemFolders: searchSystemFolders)
+                                                       searchSystemFolders: searchSystemFolders) {
+                access.record($1, at: $0, for: .extensions)
+            }
+            let scanAccess = access
             let defaults = DefaultApplicationInventory.scan(apps: apps)
             DispatchQueue.main.async {
                 self.previousAppLocations = Dictionary(self.applications.flatMap(\.installations).map { ($0.identity, $0.path) },
@@ -2209,6 +2252,7 @@ final class AppStore: ObservableObject {
                 self.selectedDeps.formIntersection(self.visibleRemains.filter(self.canRemoveRemains).map(\.id))
                 self.startupNotes = startup.notes
                 self.defaults = defaults
+                self.scanAccess = scanAccess
                 self.updater.updateInventory(apps, exclusions: self.preferences.exclusions(in: .updates))
                 self.networkMonitor.updateNames(from: apps)
                 if resetApplicationFocus { self.focusedAppID = nil }
@@ -2223,6 +2267,26 @@ final class AppStore: ObservableObject {
 
     func scanAfterSettings() {
         if (settingsNeedScan || installationsNeedScan) && !showPreferences && !showRemove { scan() }
+    }
+
+    func openDiskAccessSettings() {
+        preferencesSection = .diskAccess
+        showPreferences = true
+    }
+
+    func rescanAfterCheckingDiskAccess() {
+        settingsNeedScan = true
+        showPreferences = false
+    }
+
+    var blockedScanFolderCount: Int {
+        switch tab {
+        case .applications: return scanAccess.blocked(in: .applications).count
+        case .remains:
+            return Set(scanAccess.blocked(in: .applications) + scanAccess.blocked(in: .remains)).count
+        case .extensions: return scanAccess.blocked(in: .extensions).count
+        default: return 0
+        }
     }
 
     private func reconcileRemovalSelection(apps: [AppRecord], remains newRemains: [DepRecord]) {
@@ -3599,6 +3663,16 @@ struct RootView: View {
             VStack(spacing: 0) {
                 Header()
                 Divider()
+                if store.blockedScanFolderCount > 0 {
+                    HStack(spacing: 12) {
+                        Label("有 \(store.blockedScanFolderCount) 个位置无法读取，扫描结果可能不完整。",
+                              systemImage: "folder.badge.questionmark")
+                        Spacer()
+                        Button("检查磁盘访问权限", action: store.openDiskAccessSettings)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+                    Divider()
+                }
                 if !store.trashOffers.isEmpty {
                     HStack {
                         Label("\(store.trashOffers.count) 个应用已移到废纸篓", systemImage: "trash")
@@ -3700,7 +3774,6 @@ struct Sidebar: View {
                 HStack(spacing: 8) {
                     Button { store.showPreferences = true } label: { Image(systemName: "gearshape") }
                         .accessibilityLabel("设置…")
-                        .keyboardShortcut(",", modifiers: .command)
                     Button { store.showAbout = true } label: { Image(systemName: "info.circle") }
                     Spacer()
                     Text("0.1.0").font(.caption).foregroundStyle(.secondary)
@@ -4720,7 +4793,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         NSApp.setActivationPolicy(.regular)
         store.preferences.appearance.apply()
         NSApp.applicationIconImage = NSImage(contentsOfFile: Bundle.main.path(forResource: "AppIcon", ofType: "png") ?? "")
-        installFileMenu()
+        installMainMenu()
         let root = RootView().environmentObject(store)
         let host = NSHostingView(rootView: root)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1152, height: 712),
@@ -4866,15 +4939,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         store.reviewTrashOffers()
     }
 
-    private func installFileMenu() {
+    private func installMainMenu() {
         let mainMenu = NSApp.mainMenu ?? NSMenu()
-        if mainMenu.items.isEmpty {
+        let appMenu: NSMenu
+        if let existing = mainMenu.items.first?.submenu {
+            appMenu = existing
+        } else {
             let appItem = NSMenuItem()
-            let appMenu = NSMenu(title: "应用整理")
-            appMenu.addItem(withTitle: "退出应用整理", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+            appMenu = NSMenu(title: "应用整理")
             appItem.submenu = appMenu
-            mainMenu.addItem(appItem)
+            mainMenu.insertItem(appItem, at: 0)
         }
+        if !appMenu.items.contains(where: { $0.action == #selector(NSApplication.terminate(_:)) }) {
+            appMenu.addItem(withTitle: "退出应用整理", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
+        }
+        appMenu.insertItem(withTitle: "关于应用整理", action: #selector(openAbout), keyEquivalent: "", at: 0).target = self
+        appMenu.insertItem(.separator(), at: 1)
+        appMenu.insertItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",", at: 2).target = self
+        appMenu.insertItem(.separator(), at: 3)
+
         let fileMenu = NSMenu(title: "文件")
         let fileItem = NSMenuItem()
         fileItem.submenu = fileMenu
@@ -4891,7 +4974,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         selectionMenu.addItem(.separator())
         selectionMenu.addItem(withTitle: "取消全选", action: #selector(deselectAll), keyEquivalent: "").target = self
         mainMenu.addItem(selectionItem)
+
+        let helpMenu = NSMenu(title: "帮助")
+        let helpItem = NSMenuItem(title: helpMenu.title, action: nil, keyEquivalent: "")
+        helpItem.submenu = helpMenu
+        helpMenu.addItem(withTitle: "磁盘访问权限…", action: #selector(openDiskAccessSettings), keyEquivalent: "").target = self
+        mainMenu.addItem(helpItem)
         NSApp.mainMenu = mainMenu
+        NSApp.helpMenu = helpMenu
+    }
+
+    private var canOpenMenuSheet: Bool {
+        guard let window, window.attachedSheet == nil else { return false }
+        // Store requests can precede SwiftUI attaching the sheet to the window.
+        return !store.openingReview && !store.showRemove && !store.showPreferences && !store.showAbout &&
+            !store.showLicense && !store.showTrialResults && store.permissionsApp == nil && store.infoApp == nil &&
+            store.startupRequest == nil
+    }
+
+    @objc private func openAbout() {
+        guard canOpenMenuSheet else { return }
+        displayWindow()
+        store.showAbout = true
+    }
+
+    @objc private func openSettings() {
+        guard canOpenMenuSheet else { return }
+        displayWindow()
+        store.showPreferences = true
+    }
+
+    @objc private func openDiskAccessSettings() {
+        guard canOpenMenuSheet else { return }
+        displayWindow()
+        store.openDiskAccessSettings()
     }
 
     @objc private func selectApplication() { store.selectFocusedApp(includeBundle: true) }
@@ -4904,6 +5020,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(openAbout) || menuItem.action == #selector(openSettings) ||
+            menuItem.action == #selector(openDiskAccessSettings) { return canOpenMenuSheet }
         if menuItem.action == #selector(showSelectedPermissions) { return store.tab == .applications && store.selectedApp != nil }
         if menuItem.action == #selector(chooseAppsToReset) { return store.canStartReset }
         if menuItem.action == #selector(openTrashOffer) { return store.canReviewTrashOffers }
@@ -4951,7 +5069,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         menu.addItem(.separator())
         menu.addItem(withTitle: "检查废纸篓中的应用", action: #selector(openTrashOffer), keyEquivalent: "").target = self
         menu.addItem(.separator())
-        let settings = NSMenuItem(title: "设置…", action: #selector(openStatusSettings), keyEquivalent: "")
+        let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: "")
         settings.target = self
         menu.addItem(settings)
         let quit = NSMenuItem(title: "退出应用整理", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
@@ -4964,11 +5082,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func openStatusTab(_ item: NSMenuItem) {
         if let name = item.representedObject as? String, let tab = Tab(rawValue: name) { store.tab = tab }
         displayWindow()
-    }
-
-    @objc private func openStatusSettings() {
-        displayWindow()
-        store.showPreferences = true
     }
 }
 

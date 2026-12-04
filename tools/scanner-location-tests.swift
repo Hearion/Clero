@@ -8,16 +8,18 @@ private struct TestFailure: LocalizedError {
 
 @main
 struct ScannerLocationTests {
-    static func main() {
+    @MainActor
+    static func main() async {
         do {
-            try run()
+            try await run()
         } catch {
             fputs("FAIL: \(error.localizedDescription)\n", stderr)
             exit(EXIT_FAILURE)
         }
     }
 
-    private static func run() throws {
+    @MainActor
+    private static func run() async throws {
         let fixture = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let home = fixture.appendingPathComponent("home", isDirectory: true)
         try require(FileManager.default.homeDirectoryForCurrentUser.path == home.path, "Expected the fixture home")
@@ -75,6 +77,64 @@ struct ScannerLocationTests {
         try require(!defaultPaths.contains(app.path) && !defaultPaths.contains(legacyApp.path),
                     "A default scan should omit fixtures reachable only through custom locations")
         print("PASS default locations stay fixed, saved deep locations still scan, and resetting clears custom discovery")
+
+        let blocked = roots.appendingPathComponent("Denied")
+        let cache = home.appendingPathComponent("Library/Caches")
+        let safari = home.appendingPathComponent("Library/Safari/Extensions")
+        let missing = roots.appendingPathComponent("Missing")
+        let protectedFolders = [blocked, cache, safari]
+        for folder in protectedFolders {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        defer { for folder in protectedFolders { _ = chmod(folder.path, 0o755) } }
+        for folder in protectedFolders {
+            try require(chmod(folder.path, 0) == 0, "Could not make the fixture directory inaccessible")
+        }
+
+        var scanSettings = OrganizerPreferences()
+        scanSettings.locations = [parent.path, blocked.path, missing.path]
+        UserDefaults.standard.setVolatileDomain([OrganizerPreferences.key: try JSONEncoder().encode(scanSettings)],
+                                                 forName: UserDefaults.argumentDomain)
+        let history = RemovalHistory(path: fixture.appendingPathComponent("history.json"))
+        let store = AppStore(history: history, dock: DockPreferences(domain: id))
+        store.scan()
+        try await waitForScan(store)
+        let access = store.scanAccess
+        try require(access.blocked(in: .applications).map(\.path).contains(blocked.path)
+                    && access.blocked(in: .remains).map(\.path).contains(cache.path)
+                    && access.blocked(in: .extensions).map(\.path).contains(safari.path),
+                    "A failed read did not reach the correct application, leftover, or extension result")
+        try require(!access.blockedFolders.map(\.path).contains(missing.path),
+                    "A missing scan root was reported as a permission problem")
+        try require(store.applications.contains { $0.path.path == app.path },
+                    "A restricted scan location stopped discovery through a readable root")
+        store.tab = .remains
+        try require(store.blockedScanFolderCount >= 2, "The leftover warning did not include incomplete application discovery")
+        store.tab = .openWith
+        try require(store.blockedScanFolderCount == 0, "The warning appeared in an unrelated pane")
+
+        store.openDiskAccessSettings()
+        try require(store.showPreferences && store.preferencesSection == .diskAccess,
+                    "The warning action did not open the Disk Access settings tab")
+        for folder in protectedFolders {
+            try require(chmod(folder.path, 0o755) == 0, "Could not restore access to the fixture")
+        }
+        store.rescanAfterCheckingDiskAccess()
+        store.scanAfterSettings()
+        try await waitForScan(store)
+        try require(!store.showPreferences && Set(store.scanAccess.blockedFolders.map(\.path))
+            .isDisjoint(with: protectedFolders.map(\.path)),
+                    "The settings rescan left resolved access problems in the report")
+        print("PASS scan permission diagnostics, category visibility, direct Settings route and rescan after restoring access")
+    }
+
+    @MainActor
+    private static func waitForScan(_ store: AppStore) async throws {
+        let deadline = ContinuousClock.now + .seconds(55)
+        while store.scanning && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(35))
+        }
+        try require(!store.scanning, "The fixture scan did not finish")
     }
 
     private static func createApp(_ url: URL, id: String) throws {

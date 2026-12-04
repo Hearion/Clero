@@ -3,6 +3,10 @@ import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum PreferencesSection: Hashable {
+    case general, locations, exclusions, removal, helper, diskAccess, advanced
+}
+
 struct PreferencesView: View {
     private enum ExclusionSelection: Hashable {
         case path(String)
@@ -26,14 +30,14 @@ struct PreferencesView: View {
                 Button("完成") { store.showPreferences = false }
                     .keyboardShortcut(.defaultAction)
             }
-            TabView {
-                general.tabItem { Label("通用", systemImage: "gearshape") }
-                locations.tabItem { Label("位置", systemImage: "folder") }
-                exclusions.tabItem { Label("排除列表", systemImage: "line.3.horizontal.decrease.circle") }
-                removal.tabItem { Label("移除", systemImage: "trash") }
-                helper.tabItem { Label("帮手", systemImage: "macwindow.badge.plus") }
-                DiskAccessSettings().tabItem { Label("磁盘访问权限", systemImage: "externaldrive.badge.lock") }
-                advanced.tabItem { Label("高级", systemImage: "slider.horizontal.3") }
+            TabView(selection: $store.preferencesSection) {
+                general.tabItem { Label("通用", systemImage: "gearshape") }.tag(PreferencesSection.general)
+                locations.tabItem { Label("位置", systemImage: "folder") }.tag(PreferencesSection.locations)
+                exclusions.tabItem { Label("排除列表", systemImage: "line.3.horizontal.decrease.circle") }.tag(PreferencesSection.exclusions)
+                removal.tabItem { Label("移除", systemImage: "trash") }.tag(PreferencesSection.removal)
+                helper.tabItem { Label("帮手", systemImage: "macwindow.badge.plus") }.tag(PreferencesSection.helper)
+                DiskAccessSettings().tabItem { Label("磁盘访问权限", systemImage: "externaldrive.badge.lock") }.tag(PreferencesSection.diskAccess)
+                advanced.tabItem { Label("高级", systemImage: "slider.horizontal.3") }.tag(PreferencesSection.advanced)
             }
         }
         .padding(20)
@@ -271,6 +275,7 @@ struct PreferencesView: View {
 }
 
 struct DiskAccessSettings: View {
+    @EnvironmentObject private var store: AppStore
     @State private var access: TrashFolderWatcher.AccessReport?
 
     var body: some View {
@@ -279,6 +284,17 @@ struct DiskAccessSettings: View {
             Label("磁盘访问权限", systemImage: "lock.shield").font(.headline)
             Text("在 macOS 的「隐私与安全性」→「完全磁盘访问权限」中管理受保护位置的访问。")
                 .foregroundStyle(.secondary)
+            if !store.scanAccess.blockedFolders.isEmpty {
+                Text("上次扫描无法读取的位置").font(.subheadline.weight(.medium))
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(store.scanAccess.blockedFolders, id: \.self) { folder in
+                            Text((folder.path as NSString).abbreviatingWithTildeInPath)
+                                .font(.caption).textSelection(.enabled)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 64)
+            }
             if let access {
                 LabeledContent("本应用 · 当前用户废纸篓", value: homeTrashText(access.home))
                 if access.unavailableExternalVolumes > 0 {
@@ -286,7 +302,11 @@ struct DiskAccessSettings: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Button("检查废纸篓访问", action: checkAccess)
+            HStack {
+                Button("检查废纸篓访问", action: checkAccess)
+                Button("重新扫描", action: store.rescanAfterCheckingDiskAccess)
+                    .disabled(store.scanning || store.removalProgress != nil)
+            }
             HStack {
                 Button("打开系统设置") {
                     if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
