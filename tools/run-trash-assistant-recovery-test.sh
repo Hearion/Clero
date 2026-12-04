@@ -8,11 +8,18 @@ mkdir -p build
 fixture=$(mktemp -d "$PWD/build/.trash-assistant-test.XXXXXX")
 mount="$fixture/volume"
 parent="$fixture/Receiver.app"
-assistant="$parent/Contents/Library/LoginItems/Assistant.app"
+assistant="$parent/Contents/Library/LoginItems/AppCleanerTrashAssistant.app"
+parent_id="local.clero.test.receiver.${fixture##*.}"
+assistant_id="$parent_id.assistant"
 assistant_pid=
+registered=0
 mounted=0
 
 cleanup() {
+    if [[ "$registered" == 1 ]] && ! "$parent/Contents/MacOS/Fixture" --unregister; then
+        print -u2 "Could not unregister the isolated login item $assistant_id. Fixture preserved at $fixture"
+        return 1
+    fi
     if [[ -n "$assistant_pid" ]]; then
         kill "$assistant_pid" 2>/dev/null || true
         wait "$assistant_pid" 2>/dev/null || true
@@ -28,10 +35,12 @@ trap cleanup EXIT
 
 mkdir -p "$fixture/src" "$mount" "$parent/Contents/MacOS" "$assistant/Contents/MacOS"
 cp "$source_dir"/Sources/*.swift "$fixture/src/"
-# Replace the entry point, restrict the watcher to the isolated volume, hide
-# the test notice, and keep ticket files inside the fixture. The delegate's
-# handoff state, volume validation and queue logic are production code.
+# Use isolated bundle IDs, Trash, associated files, history, and ticket storage.
+# The Service Management calls, watcher, inspection, and handoff are production code.
 sed -i '' '/^@main$/,$d' "$fixture/src/Main.swift"
+sed -i '' 's|serviceRoots + darwinServiceRoots() {|[(TrashAssistantFixture.preferencesFolder.path, "偏好设置")] {|' "$fixture/src/Main.swift"
+sed -i '' "s/local\.appcleaner\.replica\.trashassistant/$assistant_id/g" "$fixture/src/BackgroundAssistantService.swift"
+sed -i '' 's|let home = FileManager.default.homeDirectoryForCurrentUser|let home = TrashAssistantFixture.root|' "$fixture/src/RemovalHistory.swift"
 sed -i '' 's/\[Location(folder: Self.folder)\] + Self.externalLocations()/[Location(folder: TrashAssistantFixture.trash)]/' "$fixture/src/AppRemovalReview.swift"
 sed -i '' '/notice.orderFrontRegardless()/d' "$fixture/src/TrashAssistant.swift"
 sed -i '' -e 's/let base = URL(fileURLWithFileSystemRepresentation: path, isDirectory: true, relativeTo: nil)/let base = TrashAssistantFixture.root/' \
@@ -44,13 +53,20 @@ xcrun --sdk macosx swiftc -sdk "$sdk" -parse-as-library -whole-module-optimizati
     -I "$source_dir/Native" "$fixture"/src/*.swift "$fixture/bridge.o" -o "$parent/Contents/MacOS/Fixture"
 cp "$parent/Contents/MacOS/Fixture" "$assistant/Contents/MacOS/Fixture"
 for app in "$parent" "$assistant"; do
+    if [[ "$app" == "$assistant" ]]; then
+        identifier="$assistant_id"
+        mode='<key>LSUIElement</key><true/><key>OrganizerTrashAssistant</key><true/>'
+    else
+        identifier="$parent_id"
+        mode='<key>LSBackgroundOnly</key><true/>'
+    fi
     cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-    <key>CFBundleIdentifier</key><string>local.clero.test.$(basename "$app" .app).${fixture##*.}</string>
+    <key>CFBundleIdentifier</key><string>$identifier</string>
     <key>CFBundleExecutable</key><string>Fixture</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>LSBackgroundOnly</key><true/>
+    $mode
 </dict></plist>
 EOF
 done
@@ -62,7 +78,42 @@ hdiutil create -size 32m -fs HFS+ -volname "CleroRelay-${fixture##*.}" "$fixture
 hdiutil attach -nobrowse -owners on -mountpoint "$mount" "$fixture/volume.dmg" >/dev/null
 mounted=1
 mkdir -p "$mount/.Trashes/$(id -u)/RelayTarget.app"
-"$assistant/Contents/MacOS/Fixture" > "$fixture/assistant.log" 2>&1 &
+"$assistant/Contents/MacOS/Fixture" --verify-recovery > "$fixture/assistant.log" 2>&1 &
 assistant_pid=$!
 wait "$assistant_pid"
 assistant_pid=
+
+wait_for_marker() {
+    for attempt in {1..150}; do
+        [[ -s "$fixture/$1" ]] && return
+        if [[ -s "$fixture/login-failure" ]]; then
+            cat "$fixture/login-failure" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+    print -u2 "Timed out waiting for $1"
+    return 1
+}
+
+touch "$fixture/login-mode"
+registered=1
+"$parent/Contents/MacOS/Fixture" --register
+wait_for_marker login-ready
+assistant_pid_from_system=$(<"$fixture/login-ready")
+kill -0 "$assistant_pid_from_system"
+"$parent/Contents/MacOS/Fixture" --trash-target
+wait_for_marker login-reviewed
+"$parent/Contents/MacOS/Fixture" --unregister
+for attempt in {1..100}; do
+    if ! kill -0 "$assistant_pid_from_system" 2>/dev/null; then break; fi
+    sleep 0.1
+done
+if kill -0 "$assistant_pid_from_system" 2>/dev/null; then
+    print -u2 "Isolated helper did not stop after unregistering"
+    exit 1
+fi
+registered=0
+print "Service Management launched and stopped the isolated login helper"
+cat "$fixture/login-reviewed"
+print

@@ -36,7 +36,7 @@ xcrun swiftc -parse-as-library swift/AppCleanerReplica/Sources/UpdateAppcast.swi
 build/update-appcast-tests
 ```
 
-后台助手回归在临时 HFS+ 测试卷上验证 Launch Services 接力，结束后卸载并移除该卷。 恢复回归分别使用临时 APFS 和 HFS+ 测试卷。启动项回归只注册专用夹具。
+后台助手回归需要 macOS 图形登录会话。测试使用专用登录项和临时 HFS+ 测试卷，验证系统启动助手、检测新移入废纸篓的应用、通过 Launch Services 交接检查请求，以及注销登录项后助手退出。恢复回归分别使用临时 APFS 和 HFS+ 测试卷。启动项回归只注册专用夹具。
 
 Swift 应用源代码位于 `swift/AppCleanerReplica/Sources/`。启动项使用的 macOS 互操作代码位于 `swift/AppCleanerReplica/Native/`。
 

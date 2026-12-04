@@ -231,7 +231,8 @@ struct ExtensionsPane: View {
         let showsSize = item.browser?.product != .safari || (isLegacySafari && item.size > 0)
         let title = store.extensionSort == .kind ? item.name : item.displayName
         let subtitle = item.browser.map { browser in
-            browser.context.isEmpty ? browser.product.rawValue : "\(browser.product.rawValue) · \(browser.context)"
+            if isLegacySafari { return "Safari · 旧版扩展" }
+            return browser.context.isEmpty ? browser.product.rawValue : "\(browser.product.rawValue) · \(browser.context)"
         } ?? item.path.deletingLastPathComponent().path
         return HStack(spacing: 10) {
             if removable {
@@ -278,7 +279,7 @@ struct ExtensionsPane: View {
             if let pane = item.preferencePane { preferencePaneButton(pane) }
             Button("添加到排除列表") { store.preferences.addExclusions([item.path], in: .applications) }
             if removable {
-                Button("预览移除…") { store.removeExtension(item) }
+                Button(isLegacySafari ? "预览移除扩展文件…" : "预览移除…") { store.removeExtension(item) }
             }
         })
     }

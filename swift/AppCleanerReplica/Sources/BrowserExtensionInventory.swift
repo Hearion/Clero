@@ -1,5 +1,21 @@
 import Foundation
 import CoreFoundation
+import Darwin
+
+struct LegacySafariRegistry: Hashable {
+    let target: RemovalTarget
+    let data: Data
+
+    var isCurrent: Bool {
+        target.isCurrent && (try? Data(contentsOf: target.url)) == data && target.isCurrent
+    }
+}
+
+struct LegacySafariRemoval: Hashable {
+    let registry: LegacySafariRegistry
+    let cache: RemovalTarget?
+    let cacheSize: Int64
+}
 
 extension Scanner {
     func chromeExtensions(in home: URL) -> [ExtensionRecord] {
@@ -135,36 +151,60 @@ extension Scanner {
 
     private func legacySafariExtensions(in home: URL) -> [ExtensionRecord] {
         let root = home.appendingPathComponent("Library/Safari/Extensions")
-        let registry = root.appendingPathComponent("Extensions.plist")
-        guard FileIdentity(registry)?.isDirectory == false,
-              let data = try? Data(contentsOf: registry),
+        guard let registry = RemovalTarget(root.appendingPathComponent("Extensions.plist")),
+              !registry.identity.isDirectory,
+              let data = try? Data(contentsOf: registry.url), registry.isCurrent,
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              let installed = plist["Installed Extensions"] as? [Any] else { return [] }
-        let registered = installed.reduce(into: [String: String]()) { byFilename, value in
-            guard let entry = value as? [String: Any], let filename = entry["Archive File Name"] as? String else { return }
-            byFilename[filename] = extensionName(entry["Bundle Identifier"])
-        }
-        guard !registered.isEmpty,
+              let installed = plist["Installed Extensions"] as? [Any],
               let archives = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return [] }
+        let entries = installed.compactMap { $0 as? [String: Any] }
+        let registered = Set(entries.compactMap { entry -> String? in
+            guard extensionName(entry["Bundle Identifier"]) != nil else { return nil }
+            return entry["Archive File Name"] as? String
+        })
+        guard !registered.isEmpty else { return [] }
 
-        let caches = home.appendingPathComponent("Library/Caches/com.apple.Safari/Extensions")
-        let browser = ExtensionRecord.Browser(product: .safari, context: "")
-        var items: [ExtensionRecord] = []
-        for case let archive as URL in archives where archive.pathExtension == "safariextz" {
-            let filename = archive.lastPathComponent
-            guard registered[filename] != nil else { continue }
-            let isLink = FileIdentity(symbolicLinkAt: archive) != nil
-            guard isLink || FileIdentity(archive)?.isDirectory == false else { continue }
-
-            let name = archive.deletingPathExtension().lastPathComponent
-            let cacheName = filename.replacingOccurrences(of: ".safariextz", with: ".safariextension")
-            let cache = caches.appendingPathComponent(cacheName)
-            let cacheSize = FileIdentity(cache) == nil ? 0 : allocatedSize(cache)
-            let archiveSize = isLink ? 0 : allocatedSize(archive)
-            items.append(ExtensionRecord(name: name, path: archive, kind: .browser,
-                                         size: archiveSize + cacheSize, browser: browser))
+        let candidates = archives.compactMap { value -> RemovalTarget? in
+            guard let archive = value as? URL, archive.pathExtension == "safariextz",
+                  registered.contains(archive.lastPathComponent),
+                  let target = RemovalTarget(symbolicLinkAt: archive) ?? RemovalTarget(archive),
+                  !target.identity.isDirectory else { return nil }
+            return target
         }
-        return items
+        let caches = home.appendingPathComponent("Library/Caches/com.apple.Safari/Extensions")
+        // The cache name comes from the archive filename, even for nested archives.
+        let cacheClaims = Dictionary(grouping: entries.compactMap { $0["Archive File Name"] as? String }) {
+            legacySafariCacheName($0).lowercased()
+        }
+        let archivesByName = Dictionary(grouping: candidates) { $0.url.lastPathComponent.lowercased() }
+        let snapshot = LegacySafariRegistry(target: registry, data: data)
+        let browser = ExtensionRecord.Browser(product: .safari, context: "")
+        return candidates.map { archive in
+            let filename = archive.url.lastPathComponent
+            let cacheName = legacySafariCacheName(filename)
+            let cacheURL = caches.appendingPathComponent(cacheName)
+            let cache = RemovalTarget(symbolicLinkAt: cacheURL) ?? RemovalTarget(cacheURL)
+            let cacheSize = cache.map { $0.identity.isSymbolicLink ? 0 : allocatedSize($0.url) } ?? 0
+            let archiveSize = archive.identity.isSymbolicLink ? 0 : allocatedSize(archive.url)
+            let canRemove = cacheClaims[cacheName.lowercased()]?.count == 1
+                && archivesByName[filename.lowercased()]?.count == 1
+                && (cache != nil || legacySafariCacheIsAbsent(cacheURL))
+            return ExtensionRecord(name: archive.url.deletingPathExtension().lastPathComponent,
+                                   path: archive.url, kind: .browser, size: archiveSize + cacheSize, browser: browser,
+                                   removable: canRemove, removalTarget: canRemove ? archive : nil,
+                                   legacySafariRemoval: canRemove ? LegacySafariRemoval(registry: snapshot, cache: cache,
+                                                                                       cacheSize: cacheSize) : nil)
+        }
+    }
+
+    private func legacySafariCacheName(_ filename: String) -> String {
+        filename.replacingOccurrences(of: ".safariextz", with: ".safariextension")
+    }
+
+    private func legacySafariCacheIsAbsent(_ url: URL) -> Bool {
+        guard FileIdentity.hasDirectPath(url.deletingLastPathComponent()) else { return false }
+        var info = stat()
+        return lstat(url.path, &info) != 0 && errno == ENOENT
     }
 
     private func firefoxProfiles(in root: URL) -> [(name: String, target: RemovalTarget)] {

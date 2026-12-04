@@ -225,6 +225,7 @@ private struct RemovalPreviewItem {
     var applications: [AppInstallation] = []
     var finderAlias: FinderAlias? = nil
     var removesAliasApplication = false
+    var legacySafariRegistry: LegacySafariRegistry? = nil
 
     var applicationBundle: AppInstallation? {
         guard let scannedTarget else { return nil }
@@ -349,6 +350,7 @@ struct ExtensionRecord: Identifiable, Hashable {
     var preferencePane: PreferencePane? = nil
     var removable = false
     var removalTarget: RemovalTarget? = nil
+    var legacySafariRemoval: LegacySafariRemoval? = nil
 
     var displayName: String { browser.map { "\($0.product.rawValue) - \(name)" } ?? name }
 
@@ -1196,7 +1198,8 @@ final class Scanner {
         candidates.append(contentsOf: RemainsOrigin.serviceAncestors(of: identifier))
         if candidates.contains(where: hasRegisteredApplication(withIdentifier:)) { return true }
         let descendants = descendantIDs ?? registeredDescendantApplicationIDs()
-        return descendants[identifier]?.contains(where: hasRegisteredApplication(withIdentifier:)) == true
+        return descendants[identifier]?.contains(where: hasRegisteredApplication(withIdentifier:)) == true ||
+            registeredHostOwnsEmbeddedApplication(identifier, descendantIDs: descendants)
     }
 
     func registeredApplicationOwnsShortPreference(_ identifier: String, sourceDomain: String) -> Bool {
@@ -1250,15 +1253,46 @@ final class Scanner {
         guard !id.isEmpty else { return false }
         return NSWorkspace.shared.urlsForApplications(withBundleIdentifier: id).contains { registered in
             let app = registered.resolvingSymlinksInPath()
-            guard !paths.contains(app.path), isIndependentApplication(app),
-                  let info = bundleInfo(at: app), (info["CFBundlePackageType"] as? String ?? "APPL") == "APPL",
-                  (info["CFBundleIdentifier"] as? String)?.caseInsensitiveCompare(id) == .orderedSame,
-                  let executable = Bundle(url: app)?.executableURL, executable.path.hasPrefix(app.path + "/")
-            else { return false }
-            // Launch Services can retain paths after a bundle has moved or been replaced.
-            let resolved = executable.resolvingSymlinksInPath()
-            return (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true &&
-                fm.isExecutableFile(atPath: resolved.path)
+            return !paths.contains(app.path) && isIndependentApplication(app) &&
+                usableApplicationExecutable(at: app, identifier: id) != nil
+        }
+    }
+
+    private func usableApplicationExecutable(at app: URL, identifier: String) -> URL? {
+        guard let info = bundleInfo(at: app), (info["CFBundlePackageType"] as? String ?? "APPL") == "APPL",
+              (info["CFBundleIdentifier"] as? String)?.caseInsensitiveCompare(identifier) == .orderedSame,
+              let executable = Bundle(url: app)?.executableURL, executable.path.hasPrefix(app.path + "/")
+        else { return nil }
+        // Launch Services can retain paths after a bundle has moved or been replaced.
+        let resolved = executable.resolvingSymlinksInPath()
+        guard (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              fm.isExecutableFile(atPath: resolved.path) else { return nil }
+        return resolved
+    }
+
+    private func registeredHostOwnsEmbeddedApplication(_ identifier: String, descendantIDs: [String: Set<String>]) -> Bool {
+        guard RemainsOrigin.isServiceIdentifier(identifier),
+              let domain = RemainsOrigin.shortPreferenceDomain(of: identifier),
+              let hostIDs = descendantIDs[domain] else { return false }
+        return hostIDs.contains { hostID in
+            NSWorkspace.shared.urlsForApplications(withBundleIdentifier: hostID).contains { registered in
+                let host = registered.resolvingSymlinksInPath()
+                guard isIndependentApplication(host), !isOnReadOnlyMountedVolume(host),
+                      let hostExecutable = usableApplicationExecutable(at: host, identifier: hostID),
+                      hostExecutable.path.hasPrefix(host.path + "/") else { return false }
+
+                // SogouInput-style sibling IDs may belong to apps directly inside Contents.
+                let contents = host.appendingPathComponent("Contents", isDirectory: true)
+                guard FileIdentity(contents)?.isDirectory == true,
+                      let children = try? fm.contentsOfDirectory(at: contents, includingPropertiesForKeys: nil)
+                else { return false }
+                return children.contains { helper in
+                    guard helper.pathExtension.lowercased() == "app", FileIdentity(helper)?.isDirectory == true,
+                          let executable = usableApplicationExecutable(at: helper, identifier: identifier)
+                    else { return false }
+                    return executable.path.hasPrefix(helper.path + "/")
+                }
+            }
         }
     }
 
@@ -2843,6 +2877,7 @@ final class AppStore: ObservableObject {
             cancelRunningRemoval()
             return
         }
+        guard restoring || validateLegacySafariRemovalReview() else { return }
         if let historyError {
             lastRemoved = "无法读取移除历史。\n\(historyError)"
             cancelRunningRemoval()
@@ -3097,6 +3132,9 @@ final class AppStore: ObservableObject {
             }
         }
         guard target.isCurrent else { return .failed("项目位置已变化，请重新检查。", retryable: false) }
+        guard item?.legacySafariRegistry?.isCurrent != false else {
+            return .failed("旧版 Safari 扩展的注册记录已变化，请重新扫描。", retryable: false)
+        }
         guard item?.ownedLock?.isCurrent != false else { return .failed("锁文件的所属进程已变化。", retryable: false) }
         if !runningFeishu(for: [target.url]).isEmpty {
             return .failed("飞书正在使用此文件，请退出飞书后重试。", retryable: true)
@@ -3372,7 +3410,8 @@ final class AppStore: ObservableObject {
     }
 
     func canRemoveExtension(_ item: ExtensionRecord) -> Bool {
-        item.removable && item.removalTarget != nil && preferences.mayRemove(item.path)
+        item.removable && item.removalTarget?.url.path == item.path.path && preferences.mayRemove(item.path)
+            && item.legacySafariRemoval?.cache.map { preferences.mayRemove($0.url) } != false
     }
 
     func setExtensionsChecked(_ checked: Bool, items: [ExtensionRecord]) {
@@ -3390,6 +3429,7 @@ final class AppStore: ObservableObject {
         let visible = visibleExtensions
         selectedExtensionIDs.formIntersection(visible.filter {
             canRemoveExtension($0) && previous[$0.id]?.removalTarget == $0.removalTarget
+                && previous[$0.id]?.legacySafariRemoval == $0.legacySafariRemoval
         }.map(\.id))
         // Compare with the inventory saved by the previous launch as well as
         // the previous scan in this launch, then replace the saved inventory.
@@ -3405,11 +3445,17 @@ final class AppStore: ObservableObject {
         var valid: [RemovalPreviewItem] = []
         var changed: [String] = []
         for item in items {
-            if canRemoveExtension(item), let target = item.removalTarget, target.isCurrent,
-               FileManager.default.isDeletableFile(atPath: item.path.path) {
-                valid.append(RemovalPreviewItem(path: item.path, size: item.size, scannedTarget: target))
-            } else {
+            let safari = item.legacySafariRemoval
+            guard canRemoveExtension(item), let target = item.removalTarget, isCurrentExtensionTarget(target),
+                  safari?.registry.isCurrent != false, safari?.cache.map(isCurrentExtensionTarget) != false else {
                 changed.append(item.id)
+                continue
+            }
+            valid.append(RemovalPreviewItem(path: item.path, size: item.size - (safari?.cacheSize ?? 0),
+                                            scannedTarget: target, legacySafariRegistry: safari?.registry))
+            if let safari, let cache = safari.cache {
+                valid.append(RemovalPreviewItem(path: cache.url, size: safari.cacheSize,
+                                                scannedTarget: cache, legacySafariRegistry: safari.registry))
             }
         }
         if !changed.isEmpty {
@@ -3418,6 +3464,27 @@ final class AppStore: ObservableObject {
         }
         guard !valid.isEmpty else { return }
         previewRemoval(valid)
+    }
+
+    private func isCurrentExtensionTarget(_ target: RemovalTarget) -> Bool {
+        guard target.isCurrent, preferences.mayRemove(target.url) else { return false }
+        if target.identity.isSymbolicLink {
+            return FileManager.default.isWritableFile(atPath: target.url.deletingLastPathComponent().path)
+        }
+        return FileManager.default.isDeletableFile(atPath: target.url.path)
+    }
+
+    private func validateLegacySafariRemovalReview() -> Bool {
+        // Check every reviewed part before moving any of them. The executor
+        // still checks individual identities and records each successful move.
+        let files = previewItems.values.filter { $0.legacySafariRegistry != nil }
+        let registries = Set(files.compactMap(\.legacySafariRegistry))
+        guard registries.allSatisfy(\.isCurrent),
+              files.allSatisfy({ $0.scannedTarget.map(isCurrentExtensionTarget) == true }) else {
+            lastRemoved = "旧版 Safari 扩展的注册记录、文件或移除权限已变化。请重新扫描后选择。"
+            return false
+        }
+        return true
     }
 
     func removeExtension(_ item: ExtensionRecord) {
