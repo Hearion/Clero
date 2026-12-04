@@ -59,7 +59,9 @@ final class TrashAssistantDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openParent() {
-        NSWorkspace.shared.openApplication(at: parentURL, configuration: NSWorkspace.OpenConfiguration())
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.allowsRunningApplicationSubstitution = false
+        NSWorkspace.shared.openApplication(at: parentURL, configuration: configuration)
     }
 
     @objc private nonisolated func parentApplicationChanged(_ notification: Notification) {
@@ -141,7 +143,7 @@ final class TrashAssistantDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func forwardPendingReminders() {
-        guard !handingOff, !handoffFailed, !pending.isEmpty || !offers.isEmpty else { return }
+        guard !handingOff, !pending.isEmpty || !offers.isEmpty else { return }
         var unresolved = pending
         for offer in offers where unresolved[offer.input.target]?.original == nil {
             unresolved[offer.input.target] = offer.input

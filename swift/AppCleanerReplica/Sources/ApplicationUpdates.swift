@@ -97,9 +97,9 @@ enum ApplicationUpdateChecker {
             guard !app.protected, FileIdentity(path) == location.identity,
                   let info = ApplicationUpdateChecker.bundleInfo(at: path),
                   FileIdentity(path) == location.identity,
-                  info["CFBundleIdentifier"] as? String == app.bundleID else { return nil }
+                  info["CFBundleIdentifier"] as? String == location.bundleID else { return nil }
             let primary = path == app.path
-            bundleID = app.bundleID
+            bundleID = location.bundleID
             name = primary ? app.name : Scanner.shared.localizedAppName(path) ?? path.deletingPathExtension().lastPathComponent
             self.location = location
             isAppStore = primary ? app.isAppStore : FileIdentity(path.appendingPathComponent("Contents/_MASReceipt/receipt"))?.isDirectory == false

@@ -66,7 +66,7 @@ struct AppRecord: Identifiable, Hashable {
         }
         return AppRecord(id: primaryPath, name: primary.name, originalName: primary.originalName, path: primary.path,
                          bundleID: primary.bundleID, identity: primary.identity, bundleRevision: primary.bundleRevision,
-                         version: version, compatibility: primary.compatibility, size: primary.size,
+                         version: primary.bundleRevision.displayVersion, compatibility: primary.compatibility, size: primary.size,
                          primaryLastOpened: primary.lastOpened, isSystem: isSystem, isAppStore: primary.isAppStore,
                          copies: Array(included.dropFirst()), dependencies: files, removalTarget: target)
     }
@@ -85,10 +85,12 @@ struct AppBundleCopy: Hashable {
     let isAppStore: Bool
     let removable: Bool
 
+    var searchableNames: [String] {
+        [name, originalName, path.deletingPathExtension().lastPathComponent]
+    }
+
     func matchesName(_ query: String) -> Bool {
-        [name, originalName, path.deletingPathExtension().lastPathComponent].contains {
-            $0.localizedCaseInsensitiveContains(query)
-        }
+        searchableNames.contains { $0.localizedCaseInsensitiveContains(query) }
     }
 }
 
@@ -96,6 +98,8 @@ struct AppBundleRevision: Hashable, Sendable {
     let identifier: String
     let shortVersion: String?
     let buildVersion: String?
+
+    var displayVersion: String { shortVersion ?? buildVersion ?? "" }
 
     init(info: [String: Any]) {
         identifier = (info["CFBundleIdentifier"] as? String ?? "").lowercased()
@@ -192,12 +196,15 @@ struct DepRecord: Identifiable, Hashable {
 private struct RemovalPreviewItem {
     enum Owner {
         case remainingFile(String)
+        case shortPreference(identifier: String, sourceDomain: String)
         case registeredApplications(Set<String>)
         case sharedApplicationFiles(identifier: String, knownPaths: [URL], helpers: Set<String>)
 
         var isInstalled: Bool {
             switch self {
             case .remainingFile(let id): return Scanner.shared.registeredApplicationOwnsService(id)
+            case .shortPreference(let identifier, let sourceDomain):
+                return Scanner.shared.registeredApplicationOwnsShortPreference(identifier, sourceDomain: sourceDomain)
             case .registeredApplications(let ids):
                 return ids.contains(where: Scanner.shared.hasRegisteredApplication(withIdentifier:))
             case .sharedApplicationFiles(let identifier, let paths, let helpers):
@@ -436,6 +443,12 @@ enum AppsFilter: String, CaseIterable, Identifiable {
 
 final class Scanner {
     static let shared = Scanner()
+    static let feishuBundleID = "com.electron.lark"
+    private static let feishuProcessSupportPaths = [
+        "Library/Application Support/LarkShell/first_party_sets.db",
+        "Library/Application Support/LarkShell/first_party_sets.db-journal",
+        "Library/Application Support/LarkShell/segmentation_platform",
+    ]
     private static let appMetadataKeys = [
         "kMDItemLogicalSize", kMDItemLastUsedDate as String, kMDItemVersion as String, kMDItemCFBundleIdentifier as String,
     ]
@@ -465,6 +478,11 @@ final class Scanner {
         ("/Library/LaunchAgents", "启动项"),
         ("/Library/LaunchDaemons", "启动项"),
     ]
+
+    static func isFeishuProcessSupport(_ url: URL) -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return feishuProcessSupportPaths.contains { home.appendingPathComponent($0).path == url.path }
+    }
 
     func applications(extraLocations: [String] = [], dock: DockPreferences = .standard,
                       onBrokenAliases: (([DepRecord]) -> Void)? = nil) -> [AppRecord] {
@@ -552,16 +570,10 @@ final class Scanner {
             }
         }
         onBrokenAliases?(brokenAliases)
-        var claims: [String: Int] = [:]
         for index in result.indices {
             let app = result[index]
             let helpers = embeddedIdentifiers(of: app).subtracting(bundleIDs)
-            let copies = app.copies.map { copy in
-                DepRecord(id: copy.path.path, name: copy.name, path: copy.path,
-                          kind: "应用程序副本", size: copy.size, isDirectory: true,
-                          counts: FileCounts(folders: 1), selectable: copy.removable,
-                          removalTarget: RemovalTarget(copy.path).flatMap { $0.identity == copy.identity ? $0 : nil })
-            }
+            let copies = app.copies.map(copyDependency(for:))
             let serviceDependencies = dependencies(for: app, helperIDs: helpers, serviceFiles: serviceFiles)
             let sharedData = SharedApplicationData.scan(in: app.path, bundleIdentifier: app.bundleID)
                 .compactMap { serviceFile($0.path, kind: $0.kind, selectable: false) }
@@ -591,9 +603,14 @@ final class Scanner {
             let items = copies + appAliases + serviceDependencies
                 + groupContainerDependencies(for: app, in: groupRoot, excluding: serviceDependencies)
                 + sharedData + privilegedFiles + receiptFiles + deployedExtensions
-                + dockDependencies(named: app.name, installations: app.installations.map(\.path), paths: dockPaths)
+                + app.installations.flatMap { installation in
+                    dockDependencies(named: installation.name, installations: [installation.path], paths: dockPaths)
+                }
             result[index].dependencies = items
-            for item in items { claims[item.id, default: 0] += 1 }
+        }
+        result = combinedApplicationVersions(result)
+        let claims = result.reduce(into: [String: Int]()) { counts, app in
+            for item in app.dependencies { counts[item.id, default: 0] += 1 }
         }
         for index in result.indices {
             for item in result[index].dependencies.indices {
@@ -604,6 +621,55 @@ final class Scanner {
             }
         }
         return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private func copyDependency(for copy: AppBundleCopy) -> DepRecord {
+        DepRecord(id: copy.path.path, name: copy.name, path: copy.path,
+                  kind: "应用程序副本", size: copy.size, isDirectory: true,
+                  counts: FileCounts(folders: 1), selectable: copy.removable,
+                  removalTarget: RemovalTarget(copy.path).flatMap { $0.identity == copy.identity ? $0 : nil })
+    }
+
+    private func combinedApplicationVersions(_ apps: [AppRecord]) -> [AppRecord] {
+        let products = Dictionary(grouping: apps.filter { !$0.protected && !$0.bundleID.isEmpty }) {
+            $0.bundleID.lowercased()
+        }
+        var represented = Set<String>()
+        return apps.compactMap { app in
+            let id = app.bundleID.lowercased()
+            guard !app.protected, let editions = products[id], editions.count > 1 else { return app }
+            guard represented.insert(id).inserted else { return nil }
+            let ranked = editions.sorted { Self.prefersApplicationVersion($0.version, over: $1.version) }
+            guard var primary = ranked.first else { return app }
+            let installations = ranked.flatMap(\.installations)
+            primary.copies = Array(installations.dropFirst())
+            let paths = Set(installations.map { $0.path.path })
+            var services: [DepRecord] = []
+            var serviceIndex: [String: Int] = [:]
+            for file in ranked.flatMap(\.dependencies) where file.dockItem != nil || !paths.contains(file.path.path) {
+                if let index = serviceIndex[file.id] {
+                    let previous = services[index]
+                    services[index].selectable = previous.selectable && file.selectable &&
+                        previous.removalTarget == file.removalTarget && previous.finderAlias == file.finderAlias &&
+                        previous.ownedLock == file.ownedLock
+                    services[index].helperIdentifiers.formUnion(file.helperIdentifiers)
+                } else {
+                    serviceIndex[file.id] = services.count
+                    services.append(file)
+                }
+            }
+            primary.dependencies = primary.copies.map(copyDependency(for:)) + services
+            return primary
+        }
+    }
+
+    private static func prefersApplicationVersion(_ lhs: String, over rhs: String) -> Bool {
+        switch (UpdateVersion(lhs), UpdateVersion(rhs)) {
+        case let (left?, right?): return left > right
+        case (_?, nil): return true
+        case (nil, _?): return false
+        case (nil, nil): return lhs.localizedStandardCompare(rhs) == .orderedDescending
+        }
     }
 
     private func isIndependentApplication(_ url: URL) -> Bool {
@@ -636,7 +702,7 @@ final class Scanner {
         let originalName = (info["CFBundleDisplayName"] as? String) ?? (info["CFBundleName"] as? String) ?? stem
         let name = localizedAppName(url) ?? stem
         let revision = AppBundleRevision(info: info)
-        let version = revision.shortVersion ?? revision.buildVersion ?? ""
+        let version = revision.displayVersion
         let metadata = MDItemCreateWithURL(kCFAllocatorDefault, url as CFURL)
         let indexed = metadata.flatMap { MDItemCopyAttributes($0, Self.appMetadataKeys as CFArray) as? [String: Any] } ?? [:]
         return AppRecord(id: url.path, name: name, originalName: originalName, path: url, bundleID: bundleID,
@@ -1042,7 +1108,7 @@ final class Scanner {
     private func dependencies(for app: AppRecord, helperIDs: Set<String>, serviceFiles: ServiceFileIndex) -> [DepRecord] {
         let bundleID = app.bundleID.lowercased()
         guard !bundleID.isEmpty else { return [] }
-        let names = Set([app.name, app.originalName, app.path.deletingPathExtension().lastPathComponent].map { $0.lowercased() })
+        let names = Set(app.installations.flatMap(\.searchableNames).map { $0.lowercased() })
         let matched = serviceFiles.matches(identifiers: helperIDs.union([bundleID]), appNames: names)
         let registeredHelpers = helperIDs.intersection(matched.flatMap(\.identifiers))
             .filter(hasRegisteredApplication(withIdentifier:))
@@ -1073,8 +1139,9 @@ final class Scanner {
                                   ("Library/Caches/Google/Chrome", "缓存"),
                                   ("Library/Google/GoogleSoftwareUpdate/Actives/com.google.Chrome", "应用程序支持")],
             "com.google.android.studio": [("Library/Android", "开发工具数据"), (".android", "开发工具数据")],
-            "com.electron.lark": [("Library/Application Support/LarkShell/iron", "应用程序支持"),
-                                  ("Library/Application Support/com.electron.lark.font_workaround", "应用程序支持")],
+            Self.feishuBundleID: [("Library/Application Support/LarkShell/iron", "应用程序支持"),
+                                  ("Library/Application Support/com.electron.lark.font_workaround", "应用程序支持")]
+                + Self.feishuProcessSupportPaths.map { ($0, "应用程序支持") },
             "com.sogou.inputmethod.sogou": [("Library/Application Support/Sogou", "应用程序支持"), (".sogouinput", "应用程序支持")],
             "com.macpaw.zh.cleanmymac4": [("Library/Application Support/CleanMyMac-X Menu", "应用程序支持"),
                                          ("Library/Application Support/CleanMyMac X 菜单", "应用程序支持")],
@@ -1090,7 +1157,7 @@ final class Scanner {
             let helper = URL(fileURLWithPath: "/Library/PrivilegedHelperTools/com.metacubex.ClashX.ProxyConfigHelper")
             if let item = serviceFile(helper, kind: "应用程序支持", selectable: false) { items.append(item) }
         }
-        if bundleID == "com.electron.lark" {
+        if bundleID == Self.feishuBundleID {
             let httpStorage = home.appendingPathComponent("Library/HTTPStorages/com.electron.lark.helper")
             if let index = items.firstIndex(where: { $0.path.path == httpStorage.path }) {
                 items[index].kind = "应用程序支持"
@@ -1126,6 +1193,23 @@ final class Scanner {
         return descendants[identifier]?.contains(where: hasRegisteredApplication(withIdentifier:)) == true
     }
 
+    func registeredApplicationOwnsShortPreference(_ identifier: String, sourceDomain: String) -> Bool {
+        let descendants = registeredDescendantApplicationIDs()
+        if registeredApplicationOwnsService(identifier, descendantIDs: descendants) { return true }
+        guard identifier != sourceDomain, let vendor = RemainsOrigin.preferenceVendor(of: identifier) else { return false }
+        return registeredApplicationOwnsService(sourceDomain, descendantIDs: descendants) ||
+            !registeredShortPreferenceDomains(vendors: [vendor], descendantIDs: descendants).isEmpty
+    }
+
+    private func registeredShortPreferenceDomains(vendors: Set<String>,
+                                                  descendantIDs: [String: Set<String>]) -> Set<String> {
+        Set(descendantIDs.keys.filter { domain in
+            guard RemainsOrigin.isShortPreferenceIdentifier(domain),
+                  let vendor = RemainsOrigin.preferenceVendor(of: domain), vendors.contains(vendor) else { return false }
+            return registeredApplicationOwnsService(domain, descendantIDs: descendantIDs)
+        })
+    }
+
     private func registeredDescendantApplicationIDs() -> [String: Set<String>] {
         typealias CopyApplicationURLs = @convention(c) (UnsafeMutablePointer<Unmanaged<CFArray>?>) -> OSStatus
         guard let launchServices = CFBundleGetBundleWithIdentifier("com.apple.LaunchServices" as CFString),
@@ -1144,6 +1228,9 @@ final class Scanner {
                   let identifier = (info["CFBundleIdentifier"] as? String)?.lowercased() else { continue }
             for ancestor in RemainsOrigin.serviceAncestors(of: identifier) {
                 descendants[ancestor, default: []].insert(identifier)
+            }
+            if let domain = RemainsOrigin.shortPreferenceDomain(of: identifier) {
+                descendants[domain, default: []].insert(identifier)
             }
         }
         return descendants
@@ -1221,12 +1308,18 @@ final class Scanner {
             return !owned
         }
 
+        let home = fm.homeDirectoryForCurrentUser
+        let preferencesPath = home.appendingPathComponent("Library/Preferences", isDirectory: true).path
         var remains: [DepRecord] = []
+        var shortPreferences: [(file: URL, identifier: String)] = []
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
-        func append(_ file: URL, id: String, kind: String, sourceName: String? = nil) {
-            guard isUnclaimed(file), var item = serviceFile(file, kind: kind) else { return }
+        func append(_ file: URL, id: String, kind: String, sourceName: String? = nil,
+                    shortPreferenceSource: String? = nil) {
+            guard isUnclaimed(file), var item = serviceFile(file, kind: kind),
+                  shortPreferenceSource == nil || !item.isDirectory else { return }
             let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-            item.remainsOrigin = RemainsOrigin(identifier: id, modified: modified, sourceName: sourceName)
+            item.remainsOrigin = RemainsOrigin(identifier: id, modified: modified, sourceName: sourceName,
+                                               shortPreferenceSource: shortPreferenceSource)
             remains.append(item)
         }
 
@@ -1255,7 +1348,13 @@ final class Scanner {
                     if isDarwinCache && values.isDirectory != true { continue }
                     identifier = namedID ?? serviceIdentifier(file, in: root)
                 }
-                guard let id = identifier, RemainsOrigin.isServiceIdentifier(id), isOrphaned(id), isUnclaimed(file) else { continue }
+                guard let id = identifier else { continue }
+                if root.path == preferencesPath, values.isRegularFile == true,
+                   !RemainsOrigin.isServiceIdentifier(id), RemainsOrigin.isShortPreferenceIdentifier(id) {
+                    shortPreferences.append((file, id))
+                    continue
+                }
+                guard RemainsOrigin.isServiceIdentifier(id), isOrphaned(id), isUnclaimed(file) else { continue }
                 if isDarwinTemp && !previousIDs.contains(id) { continue }
                 if isDarwinCache && !previousDomains.contains(RemainsOrigin(identifier: id, modified: nil).domain) { continue }
                 for candidate in serviceFileCandidates(file, in: root) {
@@ -1263,7 +1362,25 @@ final class Scanner {
                 }
             }
         }
-        let home = fm.homeDirectoryForCurrentUser
+        if !shortPreferences.isEmpty {
+            let anchors = Set(remains.compactMap { file -> String? in
+                guard let origin = file.remainsOrigin, origin.identifier != origin.domain,
+                      RemainsOrigin.isShortPreferenceIdentifier(origin.domain) else { return nil }
+                return origin.domain
+            })
+            let vendors = Set(anchors.compactMap(RemainsOrigin.preferenceVendor(of:)))
+                .intersection(shortPreferences.compactMap { RemainsOrigin.preferenceVendor(of: $0.identifier) })
+            if !vendors.isEmpty {
+                if descendantIDs == nil { descendantIDs = registeredDescendantApplicationIDs() }
+                let installed = Set(ids.compactMap(RemainsOrigin.shortPreferenceDomain(of:)))
+                    .union(registeredShortPreferenceDomains(vendors: vendors, descendantIDs: descendantIDs ?? [:]))
+                for (file, identifier) in shortPreferences {
+                    guard let source = RemainsOrigin.matchedShortPreferenceDomain(identifier, anchors: anchors, installed: installed),
+                          isOrphaned(identifier) else { continue }
+                    append(file, id: identifier, kind: "偏好设置", shortPreferenceSource: source)
+                }
+            }
+        }
         let claudeCode = "com.anthropic.claudecode"
         if isOrphaned(claudeCode) {
             for name in [".claude", ".claude.json"] {
@@ -2252,7 +2369,12 @@ final class AppStore: ObservableObject {
             previewRemoval(selectedRemains.map {
                 RemovalPreviewItem(path: $0.path, size: $0.size, itemCount: $0.counts.total,
                                    remainsSource: RemainsGroup.sourceID($0),
-                                   owner: $0.finderAlias == nil ? $0.remainsOrigin.map { .remainingFile($0.identifier) } : nil,
+                                   owner: $0.finderAlias == nil ? $0.remainsOrigin.map { origin in
+                                       if let source = origin.shortPreferenceSource {
+                                           return .shortPreference(identifier: origin.identifier, sourceDomain: source)
+                                       }
+                                       return .remainingFile(origin.identifier)
+                                   } : nil,
                                    scannedTarget: $0.removalTarget, finderAlias: $0.finderAlias)
             })
         case .extensions:
@@ -2282,10 +2404,17 @@ final class AppStore: ObservableObject {
             items.append(RemovalPreviewItem(path: app.path, size: app.size, scannedTarget: target, applications: [source]))
         }
         items += removableDependencies(app).filter { includeAll || selectedAssociated.contains($0.id) }
-            .map { item in
+            .compactMap { item in
                 if let alias = item.finderAlias, let linked = alias.application {
                     return RemovalPreviewItem(path: item.path, size: item.size, itemCount: item.counts.total,
                                               scannedTarget: alias.file, applications: [linked], finderAlias: alias)
+                }
+                if let dock = item.dockItem {
+                    guard let copy = app.installations.first(where: { $0.path.path == dock.url.path }),
+                          let target = RemovalTarget(copy.path), target.identity == copy.identity else { return nil }
+                    let installation = AppInstallation(target: target, revision: copy.bundleRevision)
+                    return RemovalPreviewItem(path: item.path, size: item.size, itemCount: item.counts.total,
+                                              dockItem: dock, applications: [installation])
                 }
                 var applications = [source]
                 if let target = item.removalTarget,
@@ -2652,8 +2781,7 @@ final class AppStore: ObservableObject {
             guard let dock = item.dockItem, seenDock.insert(dock.id).inserted else { return nil }
             return (dock, item.applications)
         }
-        dockPreview = dockItems.map(\.0)
-        dockApplications = Dictionary(uniqueKeysWithValues: dockItems.map { ($0.0.id, $0.1) })
+        setRemovalDockPreview(dockItems, removing: allowed)
         removalPreview = files.map(\.path)
         guard !removalPreview.isEmpty || !dockPreview.isEmpty else { return }
         restoring = false
@@ -2663,6 +2791,22 @@ final class AppStore: ObservableObject {
         for item in files { removalTargets[item.path] = item.scannedTarget }
         lastRemoved = ""
         showRemove = true
+    }
+
+    private func setRemovalDockPreview(_ candidates: [(DockItem, [AppInstallation])],
+                                        removing files: [RemovalPreviewItem]) {
+        let bundles = Dictionary(grouping: files.compactMap(\.applicationBundle), by: \.revision.identifier)
+        let items = candidates.filter { _, installations in
+            installations.allSatisfy { owner in
+                guard let selected = bundles[owner.revision.identifier] else { return true }
+                return selected.contains(owner)
+            }
+        }
+        if items.count < candidates.count, reviewMessage == nil {
+            reviewMessage = "已保留其他安装的 Dock 图标。"
+        }
+        dockPreview = items.map(\.0)
+        dockApplications = Dictionary(uniqueKeysWithValues: items.map { ($0.0.id, $0.1) })
     }
 
     func previewRestore() {
@@ -2809,13 +2953,12 @@ final class AppStore: ObservableObject {
                 guard case .file(let target) = item.target else { return nil }
                 return (target, item)
             }
-            dockPreview = items.compactMap {
-                if case .dock(let item) = $0.target { return item }
+            let dockItems = items.compactMap { entry -> (DockItem, [AppInstallation])? in
+                if case .dock(let item) = entry.target {
+                    return (item, applications[entry.id].map { [$0] } ?? [])
+                }
                 return nil
             }
-            dockApplications = Dictionary(uniqueKeysWithValues: dockPreview.map { item in
-                (item.id, applications[item.id].map { [$0] } ?? [])
-            })
             let reviewedFiles = files.map { target, item in
                 var registeredOwners = item.helperIdentifiers
                 if let id = owners[item.id] { registeredOwners.insert(id) }
@@ -2828,6 +2971,7 @@ final class AppStore: ObservableObject {
             let preparedFiles = review.origin == .drop
                 ? preservingSharedApplicationFiles(in: reviewedFiles, additionalApplications: review.groups.map(\.app))
                 : reviewedFiles
+            setRemovalDockPreview(dockItems, removing: review.origin == .drop ? reviewedFiles : [])
             removalPreview = preparedFiles.map(\.path)
             removalTargets = Dictionary(uniqueKeysWithValues: preparedFiles.compactMap { file in
                 file.scannedTarget.map { (file.path, $0) }
@@ -2858,7 +3002,27 @@ final class AppStore: ObservableObject {
                   let target = removalTargets[url], target.identity.isDirectory, target.isCurrent else { return nil }
             return target
         }
-        return RunningRemovalApplication.active(for: appTargets)
+        var running = RunningRemovalApplication.active(for: appTargets)
+        for owner in Self.activeFeishuOwners(for: removalPreview) where !running.contains(where: { $0.id == owner.id }) {
+            running.append(owner)
+        }
+        return running
+    }
+
+    private nonisolated static func runningFeishu(for paths: [URL]) -> [NSRunningApplication] {
+        guard paths.contains(where: Scanner.isFeishuProcessSupport) else { return [] }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: Scanner.feishuBundleID)
+            .filter { !$0.isTerminated }
+    }
+
+    private nonisolated static func activeFeishuOwners(for paths: [URL]) -> [RunningRemovalApplication] {
+        let targets = runningFeishu(for: paths)
+            .reduce(into: [String: RemovalTarget]()) { targets, app in
+                guard let bundle = app.bundleURL?.resolvingSymlinksInPath(),
+                      let target = RemovalTarget(bundle), target.identity.isDirectory else { return }
+                targets[bundle.path] = target
+            }
+        return RunningRemovalApplication.active(for: Array(targets.values))
     }
 
     func cancelRunningRemoval() {
@@ -2928,6 +3092,9 @@ final class AppStore: ObservableObject {
         }
         guard target.isCurrent else { return .failed("项目位置已变化，请重新检查。", retryable: false) }
         guard item?.ownedLock?.isCurrent != false else { return .failed("锁文件的所属进程已变化。", retryable: false) }
+        if !runningFeishu(for: [target.url]).isEmpty {
+            return .failed("飞书正在使用此文件，请退出飞书后重试。", retryable: true)
+        }
         guard !permanent || target.identity.isSymbolicLink || FileManager.default.isDeletableFile(atPath: target.url.path) else {
             return .failed("当前无法从此位置移除项目。", retryable: true)
         }
@@ -3805,7 +3972,9 @@ struct AppDetail: View {
             get: { store.selectedAssociated.contains(file.id) },
             set: { store.setDependenciesChecked($0, files: [file], for: app) })
         let selectable = store.canRemove(file, from: app)
-        return fileControls(file.name, selection: selection, selectable: selectable, size: file.dockItem == nil ? file.size : nil)
+        let copyVersion = app.copies.first { $0.path == file.path }?.bundleRevision.displayVersion
+        return fileControls(file.name, selection: selection, selectable: selectable,
+                            size: file.dockItem == nil ? file.size : nil, version: copyVersion)
             .help(file.path.path)
             .modifier(FileInspectionRow(url: file.path, removal: selectable ? selection : nil) {
                 if file.dockItem == nil {
@@ -3817,7 +3986,8 @@ struct AppDetail: View {
             })
     }
 
-    private func fileControls(_ name: String, selection: Binding<Bool>, selectable: Bool, size: Int64?) -> some View {
+    private func fileControls(_ name: String, selection: Binding<Bool>, selectable: Bool, size: Int64?,
+                              version: String? = nil) -> some View {
         HStack {
             Toggle(name, isOn: selection)
                 .labelsHidden()
@@ -3825,6 +3995,9 @@ struct AppDetail: View {
                 .toggleStyle(.checkbox)
                 .disabled(!selectable)
             Text(name).lineLimit(1)
+            if let version, !version.isEmpty {
+                Text("版本 \(version)").foregroundStyle(.secondary).font(.caption)
+            }
             Spacer()
             if let size {
                 Text(humanSize(size)).foregroundStyle(.secondary).font(.caption)

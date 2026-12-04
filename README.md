@@ -21,7 +21,11 @@ open "build/App Cleaner Replica.app"
 
 ```sh
 zsh tools/run-extension-tracking-tests.sh
+zsh tools/run-app-discovery-tests.sh
+zsh tools/run-trash-assistant-recovery-test.sh
 ```
+
+后台助手回归在临时 HFS+ 测试卷上验证 Launch Services 接力，结束后卸载并移除该卷。
 
 Swift 应用源代码位于 `swift/AppCleanerReplica/Sources/`。启动项使用的 macOS 互操作代码位于 `swift/AppCleanerReplica/Native/`。
 

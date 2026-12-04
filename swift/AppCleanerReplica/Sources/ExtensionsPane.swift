@@ -48,10 +48,18 @@ struct ExtensionSection: Identifiable {
     private static func kindTitle(_ item: ExtensionRecord) -> String {
         if let product = item.browser?.product { return "\(product.rawValue) 扩展" }
         if item.kind == .installer { return item.path.pathExtension.lowercased() == "ipa" ? "iOS 安装" : "Mac 安装" }
-        if [.screenSaver, .preferencePane, .internetPlugin, .widget].contains(item.kind) {
-            return "\(isSystem(item) ? "系统" : "用户")\(item.kind.rawValue)"
+        switch item.kind {
+        case .screenSaver:
+            return isSystem(item) ? "全局屏幕保护程序" : "用户屏幕保护程序"
+        case .preferencePane:
+            return isSystem(item) ? "系统面板" : "用户面板"
+        case .internetPlugin:
+            return isSystem(item) ? "系统插件" : "用户插件"
+        case .widget:
+            return isSystem(item) ? "系统小组件" : "用户小组件"
+        default:
+            return item.kind.rawValue
         }
-        return item.kind.rawValue
     }
 
     private static func isSystem(_ item: ExtensionRecord) -> Bool {

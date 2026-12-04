@@ -5,13 +5,40 @@ struct RemainsOrigin: Hashable {
     let identifier: String
     let modified: Date?
     var sourceName: String? = nil
+    var shortPreferenceSource: String? = nil
 
     private static let reverseDNS = try! NSRegularExpression(pattern: #"^[a-z]+(\.[a-z0-9-]+){2,}$"#)
+    private static let shortPreference = try! NSRegularExpression(pattern: #"^[a-z]+\.[a-z0-9-]+$"#)
     private static let temporarySuffix = try! NSRegularExpression(pattern: #"^[A-Za-z0-9]{6}$"#)
 
     static func isServiceIdentifier(_ value: String) -> Bool {
         let range = NSRange(value.startIndex..., in: value)
         return value == "io.sentry" || reverseDNS.firstMatch(in: value, range: range)?.range == range
+    }
+
+    static func isShortPreferenceIdentifier(_ value: String) -> Bool {
+        let range = NSRange(value.startIndex..., in: value)
+        return shortPreference.firstMatch(in: value, range: range)?.range == range
+    }
+
+    static func shortPreferenceDomain(of identifier: String) -> String? {
+        let domain = identifier.split(separator: ".", maxSplits: 2, omittingEmptySubsequences: false)
+            .prefix(2).joined(separator: ".")
+        return isShortPreferenceIdentifier(domain) ? domain : nil
+    }
+
+    static func preferenceVendor(of domain: String) -> String? {
+        domain.split(separator: ".").last.map(String.init)
+    }
+
+    static func matchedShortPreferenceDomain(_ identifier: String, anchors: Set<String>,
+                                             installed: Set<String>) -> String? {
+        if installed.contains(identifier) { return nil }
+        if anchors.contains(identifier) { return identifier }
+        guard let vendor = preferenceVendor(of: identifier),
+              !installed.contains(where: { preferenceVendor(of: $0) == vendor }) else { return nil }
+        let matches = anchors.filter { preferenceVendor(of: $0) == vendor }
+        return matches.count == 1 ? matches.first : nil
     }
 
     static func serviceAncestors(of identifier: String) -> [String] {
@@ -59,6 +86,7 @@ struct RemainsOrigin: Hashable {
     }
 
     var domain: String {
+        if let shortPreferenceSource { return shortPreferenceSource }
         if identifier == Self.brokenAliases { return identifier }
         if identifier == "io.sentry" || identifier.hasPrefix("io.sentry.") { return "io.sentry" }
         if identifier == "com.macpaw.cleanmymac4" { return identifier }
@@ -128,6 +156,9 @@ struct RemainsGroup: Identifiable {
     let files: [DepRecord]
     let size: Int64
     let modified: Date?
+    private var hasDuplicateName = false
+
+    var displayName: String { hasDuplicateName ? "\(name) (\(id))" : name }
 
     static func sourceID(_ file: DepRecord) -> String { file.remainsOrigin?.domain ?? file.id }
 
@@ -142,8 +173,11 @@ struct RemainsGroup: Identifiable {
     static func visibleGroups(from files: [DepRecord], query: String, filter: RemainsFilter,
                               selected: Set<String>, sort: SortMode) -> [Self] {
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let groups = Dictionary(grouping: files, by: sourceID)
-        return groups.map { Self(id: $0.key, files: $0.value) }
+        let groups = Dictionary(grouping: files, by: sourceID).map { Self(id: $0.key, files: $0.value) }
+        let nameCounts = groups.reduce(into: [String: Int]()) { counts, group in
+            counts[group.name, default: 0] += 1
+        }
+        return groups
             .filter { group in
                 if filter == .selected && !group.files.contains(where: { selected.contains($0.id) }) { return false }
                 return search.isEmpty || group.name.localizedCaseInsensitiveContains(search)
@@ -161,6 +195,11 @@ struct RemainsGroup: Identifiable {
                 let nameOrder = lhs.name.localizedStandardCompare(rhs.name)
                 if nameOrder == .orderedSame { return lhs.id < rhs.id }
                 return nameOrder == (sort == .nameDesc ? .orderedDescending : .orderedAscending)
+            }
+            .map { group in
+                var namedGroup = group
+                namedGroup.hasDuplicateName = nameCounts[group.name, default: 0] > 1
+                return namedGroup
             }
     }
 }
@@ -292,11 +331,11 @@ struct RemainsPane: View {
 
     private func groupRow(_ group: RemainsGroup) -> some View {
         HStack(spacing: 10) {
-            selectionButton(group.name, files: group.files)
+            selectionButton(group.displayName, files: group.files)
             Image(systemName: "shippingbox").foregroundStyle(.secondary)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(group.name).lineLimit(1)
+                Text(group.displayName).lineLimit(1)
                 if let date = group.modified {
                     Text(date.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh-Hans"))))
                         .font(.caption).foregroundStyle(.secondary)
@@ -308,7 +347,7 @@ struct RemainsPane: View {
         .padding(.vertical, 5)
         .tag(group.id)
         .contextMenu {
-            Button("将“\(group.name)”添加到排除列表") { store.excludeRemains(group) }
+            Button("将“\(group.displayName)”添加到排除列表") { store.excludeRemains(group) }
         }
     }
 
@@ -319,9 +358,9 @@ struct RemainsPane: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 15) {
                 HStack(spacing: 9) {
-                    selectionButton(group.name, files: group.files)
+                    selectionButton(group.displayName, files: group.files)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(group.name).font(.title3.bold()).textSelection(.enabled)
+                        Text(group.displayName).font(.title3.bold()).textSelection(.enabled)
                         Text(group.id).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     }
                     Spacer()
