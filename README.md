@@ -1,0 +1,28 @@
+# Clero
+
+Clero 是面向 macOS 的原生应用整理工具，使用 SwiftUI 和 AppKit，默认界面为简体中文。
+
+- 扫描已安装应用及关联文件，提供移除预览、废纸篓恢复和移除记录。
+- 查看残留文件、启动项、浏览器扩展和默认应用。
+- 查看各应用的实时与历史流量。
+
+## 本地构建
+
+需要 macOS 13 或更新版本，以及 Xcode 或 Xcode Command Line Tools。
+
+```sh
+zsh swift/build.sh
+open "build/App Cleaner Replica.app"
+```
+
+构建脚本输出包含后台废纸篓助手的 Intel 和 Apple Silicon 通用包，并执行本地签名校验。
+
+## 回归测试
+
+```sh
+zsh tools/run-extension-tracking-tests.sh
+```
+
+Swift 应用源代码位于 `swift/AppCleanerReplica/Sources/`。启动项使用的 macOS 互操作代码位于 `swift/AppCleanerReplica/Native/`。
+
+后续功能、修复和维护统一在 Swift 原生版进行。
