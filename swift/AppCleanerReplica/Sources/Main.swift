@@ -335,6 +335,8 @@ struct ExtensionRecord: Identifiable, Hashable {
         var enabled: Bool? = nil
         var containingApp: URL? = nil
         var profile: RemovalTarget? = nil
+
+        var isLegacySafariArchive: Bool { product == .safari && containingApp == nil }
     }
 
     var id: String { path.path }
@@ -453,7 +455,7 @@ final class Scanner {
         "kMDItemLogicalSize", kMDItemLastUsedDate as String, kMDItemVersion as String, kMDItemCFBundleIdentifier as String,
     ]
     private static let nonInstallationFolders: Set<String> = [
-        ".Trash", ".Trashes", "AppTranslocation", "Backups.backupdb", ".timemachine",
+        ".Trash", ".Trashes", "AppTranslocation", "Backups.backupdb",
     ]
     private static let containingPackages: Set<String> = [
         "app", "framework", "bundle", "xpc", "appex", "plugin", "saver", "prefpane", "systemextension",
@@ -672,9 +674,13 @@ final class Scanner {
         }
     }
 
+    private static func isNonInstallationFolder(_ component: String) -> Bool {
+        nonInstallationFolders.contains(component) || component.contains(".timemachine")
+    }
+
     private func isIndependentApplication(_ url: URL) -> Bool {
         url.pathExtension.lowercased() == "app" && !url.pathComponents.dropLast().contains { component in
-            Self.nonInstallationFolders.contains(component) ||
+            Self.isNonInstallationFolder(component) ||
                 Self.containingPackages.contains((component as NSString).pathExtension.lowercased())
         }
     }
@@ -833,7 +839,7 @@ final class Scanner {
                                        options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [] }
         var bundles: [URL] = []
         for case let url as URL in files {
-            if appLinks && Self.nonInstallationFolders.contains(url.lastPathComponent) {
+            if appLinks && Self.isNonInstallationFolder(url.lastPathComponent) {
                 files.skipDescendants()
                 continue
             }

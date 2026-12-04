@@ -27,6 +27,8 @@ zsh tools/run-startup-source-tests.sh
 zsh tools/run-removal-history-tests.sh
 zsh tools/run-default-application-inventory-tests.sh
 zsh tools/run-leftover-attribution-tests.sh
+zsh tools/run-browser-extension-tests.sh
+zsh tools/run-scanner-location-tests.sh
 
 mkdir -p build
 xcrun swiftc -parse-as-library swift/AppCleanerReplica/Sources/UpdateAppcast.swift \

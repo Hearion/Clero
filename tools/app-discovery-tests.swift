@@ -62,6 +62,31 @@ struct AppDiscoveryTests {
         try verifyPermissionScope(bundleID: id, primary: primary, copy: copy, home: home)
         try createApp(copy, id: id.uppercased(), originalName: originalName, name: copyName, version: "2.1", build: "12")
         try verifyCatalog(copyVersion: "2.1")
+        try verifyTimeMachineCatalog(home: home, token: token)
+    }
+
+    private static func verifyTimeMachineCatalog(home: URL, token: String) throws {
+        let root = home.appendingPathComponent("Time Machine fixture", isDirectory: true)
+        let live = root.appendingPathComponent("Live/Live.app", isDirectory: true)
+        let backup = root.appendingPathComponent("Mac.timemachine/Applications/Archived.app", isDirectory: true)
+        let linked = home.appendingPathComponent("Link Target/Linked.app", isDirectory: true)
+        let link = root.appendingPathComponent("Shortcut.app")
+        let prefix = "org.clero.backup-\(token)"
+        try createApp(live, id: prefix + ".live", originalName: "Live", name: "当前应用", version: "1", build: "1")
+        try createApp(backup, id: prefix + ".backup", originalName: "Archived", name: "备份应用", version: "1", build: "1")
+        try createApp(linked, id: prefix + ".linked", originalName: "Linked", name: "链接应用", version: "1", build: "1")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: linked)
+
+        let rows = Scanner.shared.applications(extraLocations: [root.path], dock: DockPreferences(domain: prefix))
+            .filter { $0.bundleID.hasPrefix(prefix) }
+        let actual = Set(rows.map(\.path))
+        guard actual == [live, linked] else {
+            throw TestFailure(message: "expected Live.app and the canonical Linked.app; found \(actual.map(\.lastPathComponent).sorted())")
+        }
+        guard rows.first(where: { $0.path == linked })?.name == "链接应用" else {
+            throw TestFailure(message: "the symbolic link did not use its target's localized display name")
+        }
+        print("PASS catalog: physical app and localized symbolic-link target found; Mac.timemachine backup omitted")
     }
 
     private static func verifyPermissionScope(bundleID: String, primary: URL, copy: URL, home: URL) throws {

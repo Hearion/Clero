@@ -152,10 +152,14 @@ struct OrganizerPreferences: Codable, Equatable {
     }
 
     mutating func addLocations(_ urls: [URL]) {
-        let existing = Set(OrganizerScanLocations.builtIn.map(OrganizerScanLocations.expand))
+        let builtIn = OrganizerScanLocations.builtIn.map(OrganizerScanLocations.expand)
         for url in urls where (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
             let path = Self.canonical(url)
-            if !existing.contains(path), !locations.contains(path) { locations.append(path) }
+            let alreadyCovered = (builtIn + locations).contains { root in
+                let descendantPrefix = root.hasSuffix("/") ? root : root + "/"
+                return path == root || path.hasPrefix(descendantPrefix)
+            }
+            if !alreadyCovered { locations.append(path) }
         }
     }
 

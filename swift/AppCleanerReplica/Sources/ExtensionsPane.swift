@@ -227,6 +227,8 @@ struct ExtensionsPane: View {
         let selection = Binding(get: { store.selectedExtensionIDs.contains(item.id) },
                                 set: { store.setExtensionsChecked($0, items: [item]) })
         let removable = store.canRemoveExtension(item)
+        let isLegacySafari = item.browser?.isLegacySafariArchive == true
+        let showsSize = item.browser?.product != .safari || (isLegacySafari && item.size > 0)
         let title = store.extensionSort == .kind ? item.name : item.displayName
         let subtitle = item.browser.map { browser in
             browser.context.isEmpty ? browser.product.rawValue : "\(browser.product.rawValue) · \(browser.context)"
@@ -256,8 +258,8 @@ struct ExtensionsPane: View {
                 Text(enabled ? "已启用" : "已停用").font(.caption).foregroundStyle(.secondary)
                     .help(item.browser == nil ? "按插件所在的资料库目录显示" : "按浏览器个人资料中的偏好记录显示")
             }
-            Text(item.browser?.product == .safari ? "—" : humanSize(item.size)).font(.caption)
-            if let browser = item.browser,
+            Text(showsSize ? humanSize(item.size) : "—").font(.caption)
+            if let browser = item.browser, !isLegacySafari,
                let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.product.bundleID) {
                 Button(browser.product == .safari ? "打开 Safari" : "在浏览器中管理") {
                     openManagement(errorTitle: "无法打开浏览器") { try await browser.openManagement(at: app) }

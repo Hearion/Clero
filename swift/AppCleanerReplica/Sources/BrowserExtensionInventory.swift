@@ -108,7 +108,7 @@ extension Scanner {
     func safariExtensions(in apps: [AppRecord]) -> [ExtensionRecord] {
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
-        return apps.flatMap { app in
+        let bundled = apps.flatMap { app in
             app.installations.flatMap { installation -> [ExtensionRecord] in
                 let appPath = installation.path
                 let folder = appPath.appendingPathComponent("Contents/PlugIns")
@@ -130,6 +130,41 @@ extension Scanner {
                 }
             }
         }
+        return bundled + legacySafariExtensions(in: fm.homeDirectoryForCurrentUser)
+    }
+
+    private func legacySafariExtensions(in home: URL) -> [ExtensionRecord] {
+        let root = home.appendingPathComponent("Library/Safari/Extensions")
+        let registry = root.appendingPathComponent("Extensions.plist")
+        guard FileIdentity(registry)?.isDirectory == false,
+              let data = try? Data(contentsOf: registry),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let installed = plist["Installed Extensions"] as? [Any] else { return [] }
+        let registered = installed.reduce(into: [String: String]()) { byFilename, value in
+            guard let entry = value as? [String: Any], let filename = entry["Archive File Name"] as? String else { return }
+            byFilename[filename] = extensionName(entry["Bundle Identifier"])
+        }
+        guard !registered.isEmpty,
+              let archives = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return [] }
+
+        let caches = home.appendingPathComponent("Library/Caches/com.apple.Safari/Extensions")
+        let browser = ExtensionRecord.Browser(product: .safari, context: "")
+        var items: [ExtensionRecord] = []
+        for case let archive as URL in archives where archive.pathExtension == "safariextz" {
+            let filename = archive.lastPathComponent
+            guard registered[filename] != nil else { continue }
+            let isLink = FileIdentity(symbolicLinkAt: archive) != nil
+            guard isLink || FileIdentity(archive)?.isDirectory == false else { continue }
+
+            let name = archive.deletingPathExtension().lastPathComponent
+            let cacheName = filename.replacingOccurrences(of: ".safariextz", with: ".safariextension")
+            let cache = caches.appendingPathComponent(cacheName)
+            let cacheSize = FileIdentity(cache) == nil ? 0 : allocatedSize(cache)
+            let archiveSize = isLink ? 0 : allocatedSize(archive)
+            items.append(ExtensionRecord(name: name, path: archive, kind: .browser,
+                                         size: archiveSize + cacheSize, browser: browser))
+        }
+        return items
     }
 
     private func firefoxProfiles(in root: URL) -> [(name: String, target: RemovalTarget)] {
