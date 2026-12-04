@@ -69,6 +69,7 @@ struct CrossVolumeRestoration: Codable, Sendable {
         try receipt.validate(original: original, trashed: trashed)
         let published: RemovalTarget
         if let current = receipt.publishedFile(for: original) {
+            if trashed.isCurrent { try receipt.requirePublishedContents(current) }
             published = current
         } else {
             let source = receipt.heldFile(for: trashed).flatMap { $0.isCurrent ? $0 : nil } ?? trashed
@@ -173,8 +174,16 @@ struct CrossVolumeRestoration: Codable, Sendable {
                 trashCleanupStarted = true
                 try checkpoint(self)
             }
+            try requirePublishedContents(published)
             guard published.isCurrent, held.isCurrent else { throw RestoreStatus.destinationOccupied }
             try FileManager.default.removeItem(at: held.url)
+        }
+    }
+
+    private func requirePublishedContents(_ published: RemovalTarget) throws {
+        guard let copiedContents,
+              (try? Self.fingerprint(published, contentsOnly: true)) == copiedContents else {
+            throw RestoreStatus.crossVolumeDestinationChanged
         }
     }
 

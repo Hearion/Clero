@@ -216,7 +216,7 @@ struct StartupPane: View {
                     Text(item.name).font(.title3.bold()).textSelection(.enabled)
                     LabeledContent("类别", value: item.kind.rawValue)
                     LabeledContent("状态", value: status(item))
-                    if let other = item.otherLoadedPlist {
+                    if case .differentPlist(let other)? = item.labelConflict {
                         LabeledContent("已加载来源") { Text(other.path).textSelection(.enabled) }
                     }
                     if let authorization = item.backgroundAuthorization {
@@ -256,7 +256,7 @@ struct StartupPane: View {
     }
 
     private func status(_ item: StartupRecord) -> String {
-        if item.otherLoadedPlist != nil { return "同标识符已从其他位置加载" }
+        if let conflict = item.labelConflict { return conflict.summary }
         var parts: [String] = []
         if let enabled = item.enabled { parts.append(enabled ? "已启用" : "已停用") }
         if let loaded = item.loaded { parts.append(loaded ? "已加载" : "未加载") }

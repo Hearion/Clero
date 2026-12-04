@@ -1,5 +1,7 @@
 import Darwin
 import Foundation
+import Security
+import SQLite3
 
 private struct TestFailure: LocalizedError {
     let message: String
@@ -57,8 +59,55 @@ struct AppDiscoveryTests {
         }
 
         try verifyCatalog(copyVersion: "1.2")
+        try verifyPermissionScope(bundleID: id, primary: primary, copy: copy, home: home)
         try createApp(copy, id: id.uppercased(), originalName: originalName, name: copyName, version: "2.1", build: "12")
         try verifyCatalog(copyVersion: "2.1")
+    }
+
+    private static func verifyPermissionScope(bundleID: String, primary: URL, copy: URL, home: URL) throws {
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        var requirementData: CFData?
+        guard SecStaticCodeCreateWithPath(copy as CFURL, [], &code) == errSecSuccess, let code,
+              SecCodeCopyDesignatedRequirement(code, [], &requirement) == errSecSuccess, let requirement,
+              SecRequirementCopyData(requirement, [], &requirementData) == errSecSuccess, let requirementData,
+              let primaryExecutable = Bundle(url: primary)?.executableURL,
+              let copyExecutable = Bundle(url: copy)?.executableURL else {
+            throw TestFailure(message: "could not obtain the signed fixture's designated requirement and executable paths")
+        }
+        let hex = (requirementData as Data).map { String(format: "%02x", $0) }.joined()
+        let databaseURL = home.appendingPathComponent("permissions.sqlite")
+        var database: OpaquePointer?
+        let opened = sqlite3_open(databaseURL.path, &database)
+        defer { sqlite3_close(database) }
+        guard opened == SQLITE_OK else { throw TestFailure(message: "could not create the permissions fixture") }
+        func literal(_ value: String) -> String {
+            "'\(value.replacingOccurrences(of: "'", with: "''"))'"
+        }
+        let setup = """
+            CREATE TABLE access (
+                service TEXT, client TEXT, client_type INTEGER, auth_value INTEGER, auth_reason INTEGER,
+                policy_id INTEGER, csreq BLOB, indirect_object_identifier TEXT
+            );
+            INSERT INTO access VALUES
+                ('kTCCServiceCamera', \(literal(primaryExecutable.path)), 1, 2, 2, NULL, X'\(hex)', 'UNUSED'),
+                ('kTCCServiceScreenCapture', \(literal(primary.path)), 1, 2, 2, NULL, X'\(hex)', 'UNUSED'),
+                ('kTCCServiceMicrophone', \(literal(copyExecutable.path)), 1, 2, 2, NULL, X'\(hex)', 'UNUSED'),
+                ('kTCCServiceAccessibility', \(literal(copy.path)), 1, 2, 2, NULL, X'\(hex)', 'UNUSED'),
+                ('kTCCServiceAppleEvents', \(literal(bundleID)), 0, 2, 2, NULL, X'\(hex)', 'org.clero.recipient');
+            """
+        guard sqlite3_exec(database, setup, nil, nil, nil) == SQLITE_OK else {
+            throw TestFailure(message: "could not populate the permissions fixture")
+        }
+        let subject = AppPermissionSubject(bundleID: bundleID, bundles: [primary, copy])
+        let snapshot = ApplicationPermissions.read(subject, databases: [databaseURL])
+        let expected = ["Microphone", "Accessibility", "AppleEvents"]
+        guard snapshot.readStores == 1, snapshot.rows.map(\.id) == expected,
+              snapshot.rows.map(\.resetService) == [nil, nil, "AppleEvents"],
+              snapshot.rows.last?.recipients == ["org.clero.recipient"] else {
+            throw TestFailure(message: "expected permissions for the matching copy and bundle ID; found \(snapshot.rows.map(\.id))")
+        }
+        print("PASS permissions: stale executable and bundle paths rejected; matching path and bundle-ID grants retained")
     }
 
     private static func createApp(_ url: URL, id: String, originalName: String, name: String,

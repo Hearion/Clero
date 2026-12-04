@@ -97,7 +97,7 @@ enum ApplicationPermissions {
 
     private struct Entry: Hashable {
         let service: String
-        let clientType: Int32
+        let clientPath: String?
         let value: Int32
         let managed: Bool
         let requirement: Data?
@@ -108,14 +108,17 @@ enum ApplicationPermissions {
         let locations = databases ?? stores
         let paths = subject.executablePaths
         let sources = locations.compactMap { access(in: $0, subject: subject, paths: paths) }
-        var validation = [Data: Bool]()
+        var validation = [Data: [URL: Bool]]()
         var categories: [String: Set<Entry>] = [:]
         for item in sources.joined() {
             if let requirement = item.requirement {
-                let matches = validation[requirement] ?? subject.bundles.contains {
-                    matchesSigningRequirement(requirement, bundle: $0)
+                let candidates = item.clientPath.map { [URL(fileURLWithPath: $0)] } ?? subject.bundles
+                let matches = candidates.contains { url in
+                    if let cached = validation[requirement]?[url] { return cached }
+                    let valid = matchesSigningRequirement(requirement, at: url)
+                    validation[requirement, default: [:]][url] = valid
+                    return valid
                 }
-                validation[requirement] = matches
                 if !matches { continue }
             }
             let category = AppPermissionCategory.aliases[item.service] ?? item.service
@@ -125,7 +128,7 @@ enum ApplicationPermissions {
             guard let grants = categories[category.id], !grants.isEmpty else { return nil }
             let managed = grants.contains(where: \.managed)
             let canReset = subject.canReset && !managed &&
-                grants.allSatisfy { $0.clientType == 0 && $0.service == category.resetService }
+                grants.allSatisfy { $0.clientPath == nil && $0.service == category.resetService }
             let status = managed ? "由组织管理" : grants.allSatisfy { $0.value == 3 } ? "有限访问" : "已授权"
             return AppPermissionRow(category: category, authorization: status,
                                     recipients: Set(grants.compactMap(\.recipient)).sorted(),
@@ -142,7 +145,8 @@ enum ApplicationPermissions {
         sqlite3_busy_timeout(handle, 700)
         let placeholders = Array(repeating: "?", count: max(1, paths.count)).joined(separator: ", ")
         let query = """
-            SELECT service, client_type, auth_value, auth_reason, policy_id, csreq, indirect_object_identifier
+            SELECT service, CASE WHEN client_type = 1 THEN client END, auth_value,
+                   auth_reason, policy_id, csreq, indirect_object_identifier
             FROM access
             WHERE (client_type = 0 AND client = ?) OR (client_type = 1 AND client IN (\(placeholders)))
             """
@@ -164,7 +168,7 @@ enum ApplicationPermissions {
                 let recipient = columnText(statement, 6).flatMap { $0.isEmpty || $0 == "UNUSED" ? nil : $0 }
                 let managed = sqlite3_column_int(statement, 3) == 6 || sqlite3_column_type(statement, 4) != SQLITE_NULL
                 entries.append(.init(service: String(name.dropFirst("kTCCService".count)),
-                                     clientType: sqlite3_column_int(statement, 1), value: value, managed: managed,
+                                     clientPath: columnText(statement, 1), value: value, managed: managed,
                                      requirement: requirement, recipient: recipient))
             }
             result = sqlite3_step(statement)
@@ -176,11 +180,11 @@ enum ApplicationPermissions {
         sqlite3_column_text(statement, index).map { String(cString: $0) }
     }
 
-    private static func matchesSigningRequirement(_ data: Data, bundle: URL) -> Bool {
+    private static func matchesSigningRequirement(_ data: Data, at url: URL) -> Bool {
         var requirement: SecRequirement?
         guard SecRequirementCreateWithData(data as CFData, [], &requirement) == errSecSuccess, let requirement else { return false }
         var code: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(bundle as CFURL, [], &code) == errSecSuccess, let code else { return false }
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code else { return false }
         let flags = SecCSFlags(rawValue: UInt32(kSecCSBasicValidateOnly) | UInt32(kSecCSDoNotValidateResources) | (1 << 29))
         return SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
     }

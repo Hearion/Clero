@@ -23,6 +23,18 @@ enum StartupAction {
     }
 }
 
+enum StartupLabelConflict: Equatable {
+    case differentPlist(URL)
+    case unverifiedSource
+
+    var summary: String {
+        switch self {
+        case .differentPlist: return "同标识符已从其他位置加载"
+        case .unverifiedSource: return "同标识符已加载，无法确认来源"
+        }
+    }
+}
+
 struct StartupRecord: Identifiable {
     var id: String { key ?? kind.rawValue + "|" + (path?.path ?? identifier) }
     let name: String
@@ -36,7 +48,7 @@ struct StartupRecord: Identifiable {
     let action: StartupAction?
     var key: String? = nil
     var loaded: Bool? = nil
-    var otherLoadedPlist: URL? = nil
+    var labelConflict: StartupLabelConflict? = nil
     var backgroundAuthorization: SMAppService.Status? = nil
     var ownerTarget: RemovalTarget? = nil
     var size: Int64 = 0
@@ -239,8 +251,11 @@ struct StartupAgent {
     private func matchesLoadedService(in domain: String, allowOtherPlist: Bool) throws -> Bool {
         guard let loaded = try Launchd.service(domain, label) else { return false }
         if loaded.matchesPath(target.url) { return true }
-        if allowOtherPlist, loaded.otherPlist(than: target.url) != nil { return false }
-        throw StartupError("同名服务已从另一个位置加载。")
+        if let other = loaded.otherPlist(than: target.url) {
+            if allowOtherPlist { return false }
+            throw StartupError(StartupLabelConflict.differentPlist(other).summary + "。")
+        }
+        throw StartupError(StartupLabelConflict.unverifiedSource.summary + "。")
     }
 
     private func loadedDomains(allowOtherPlist: Bool = false) throws -> [String] {
@@ -337,8 +352,8 @@ struct StartupInventory {
                       LaunchJob.validLabel(job.label) else { continue }
                 let status = runtime.jobStatus(job, kind: kind, path: url)
                 let states = overridesByDomain[status.domain]
-                let enabled = status.otherPlist == nil ? states.map { $0[job.label] ?? !(job.disabled ?? false) } : nil
-                let target = personal && states != nil ? RemovalTarget(url) : nil
+                let enabled = status.labelConflict == nil ? states.map { $0[job.label] ?? !(job.disabled ?? false) } : nil
+                let target = personal && states != nil && status.labelConflict != .unverifiedSource ? RemovalTarget(url) : nil
                 let action = target.map {
                     StartupAction.agent(StartupAgent(label: job.label, domain: status.domain, target: $0, contents: data,
                         size: Int64(values.totalFileAllocatedSize ?? 0)))
@@ -348,7 +363,7 @@ struct StartupInventory {
                 inventory.items.append(StartupRecord(name: namedApplication.map(displayName) ?? job.label,
                     identifier: job.label, path: url, kind: kind, enabled: enabled, running: status.running,
                     program: job.executable(), owner: owner.map(displayName), action: action, loaded: status.loaded,
-                    otherLoadedPlist: status.otherPlist, backgroundAuthorization: SMAppService.statusForLegacyPlist(at: url),
+                    labelConflict: status.labelConflict, backgroundAuthorization: SMAppService.statusForLegacyPlist(at: url),
                     ownerTarget: owner))
             }
         }
@@ -372,7 +387,7 @@ struct StartupInventory {
             let reported = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             var known = Set(inventory.items.map(\.id))
             for index in inventory.items.indices
-                where inventory.items[index].enabled == nil && inventory.items[index].otherLoadedPlist == nil {
+                where inventory.items[index].enabled == nil && inventory.items[index].labelConflict == nil {
                 inventory.items[index].enabled = reported[inventory.items[index].id]?.enabled
             }
             for record in records where known.insert(record.id).inserted {
@@ -470,9 +485,9 @@ struct StartupInventory {
                         let status = runtime.jobStatus(job, kind: kind, path: url,
                                                        executable: executable.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil })
                         items.append(StartupRecord(name: hostName, identifier: job.label, path: url, kind: kind,
-                            enabled: status.otherPlist == nil ? status.loaded : nil, running: status.running,
+                            enabled: status.labelConflict == nil ? status.loaded : nil, running: status.running,
                             program: executable, owner: hostName, action: nil, loaded: status.loaded,
-                            otherLoadedPlist: status.otherPlist, ownerTarget: host))
+                            labelConflict: status.labelConflict, ownerTarget: host))
                     }
                 }
             }
@@ -507,22 +522,22 @@ private struct StartupRuntimeProbe {
     private var results: [String: Lookup] = [:]
 
     mutating func jobStatus(_ job: LaunchJob, kind: StartupKind, path: URL, executable: URL? = nil)
-        -> (domain: String, loaded: Bool?, running: Bool?, otherPlist: URL?) {
+        -> (domain: String, loaded: Bool?, running: Bool?, labelConflict: StartupLabelConflict?) {
         let preferred = kind == .launchDaemon ? "system" : job.preferredAgentDomain
         let primary = status(preferred, job.label, path: path, executable: executable)
-        if kind == .launchAgent, primary.loaded != true, primary.otherPlist == nil {
+        if kind == .launchAgent, primary.loaded != true, primary.labelConflict == nil {
             let alternate = preferred == Launchd.userDomain ? Launchd.guiDomain : Launchd.userDomain
             let secondary = status(alternate, job.label, path: path, executable: executable)
-            if secondary.loaded == true || secondary.otherPlist != nil {
-                return (alternate, secondary.loaded, secondary.running, secondary.otherPlist)
+            if secondary.loaded == true || secondary.labelConflict != nil {
+                return (alternate, secondary.loaded, secondary.running, secondary.labelConflict)
             }
         }
-        return (preferred, primary.loaded, primary.running, primary.otherPlist)
+        return (preferred, primary.loaded, primary.running, primary.labelConflict)
     }
 
     mutating func status(_ domain: String, _ label: String, path: URL, executable: URL? = nil,
                          owner: RemovalTarget? = nil, hostCopies: [AppBundleCopy] = [])
-        -> (loaded: Bool?, running: Bool?, otherPlist: URL?) {
+        -> (loaded: Bool?, running: Bool?, labelConflict: StartupLabelConflict?) {
         let key = "\(domain)/\(label)"
         if results[key] == nil {
             do { results[key] = try Launchd.service(domain, label).map(Lookup.service) ?? .absent }
@@ -532,7 +547,7 @@ private struct StartupRuntimeProbe {
         case .service(let service):
             // Submitted login items may only expose their executable through the live PID.
             if service.matchesPath(path) { return (true, service.running, nil) }
-            if let other = service.otherPlist(than: path) { return (false, nil, other) }
+            if let other = service.otherPlist(than: path) { return (false, nil, .differentPlist(other)) }
             let matchesExecutable = executable.map { service.matchesRunningExecutable($0) } ?? false
             if matchesExecutable { return (true, service.running, nil) }
             if service.running == false, service.programIdentifier == label,
@@ -544,7 +559,7 @@ private struct StartupRuntimeProbe {
                 }
                 if copies.count == 1 && copies[0].identity == owner.identity { return (true, false, nil) }
             }
-            return (nil, nil, nil)
+            return (nil, nil, path.pathExtension.lowercased() == "plist" ? .unverifiedSource : nil)
         case .absent: return (false, false, nil)
         case .unavailable, nil: return (nil, nil, nil)
         }
