@@ -1,0 +1,201 @@
+import AppKit
+import Foundation
+
+enum OrganizerAppearance: String, Codable, CaseIterable, Identifiable {
+    case automatic = "自动"
+    case light = "浅色"
+    case dark = "深色"
+
+    var id: Self { self }
+
+    @MainActor
+    func apply() {
+        switch self {
+        case .automatic: NSApp.appearance = nil
+        case .light: NSApp.appearance = NSAppearance(named: .aqua)
+        case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
+enum OrganizerRemoval: String, Codable, CaseIterable, Identifiable {
+    case trash = "移至废纸篓"
+    case permanent = "永久删除项目"
+
+    var id: Self { self }
+}
+
+enum OrganizerUnusedAge: String, Codable, CaseIterable, Identifiable {
+    case any = "全部时间"
+    case day = "大于 1天"
+    case week = "大于 1周"
+    case twoWeeks = "大于 2周"
+    case month = "大于 1个月"
+    case threeMonths = "大于 3个月"
+    case sixMonths = "大于 6个月"
+    case year = "大于 1年"
+    case twoYears = "大于 2年"
+
+    var id: Self { self }
+
+    func matches(_ date: Date?, asOf now: Date = Date()) -> Bool {
+        guard let date else { return true }
+        let days: Int
+        switch self {
+        case .any: days = 0
+        case .day: days = 1
+        case .week: days = 7
+        case .twoWeeks: days = 14
+        case .month: days = 31
+        case .threeMonths: days = 93
+        case .sixMonths: days = 186
+        case .year: days = 372
+        case .twoYears: days = 744
+        }
+        return now.timeIntervalSince(date) > TimeInterval(days * 86_400)
+    }
+}
+
+enum OrganizerExclusionScope: String, Codable, CaseIterable, Identifiable {
+    case applications = "应用程序"
+    case updates = "更新"
+    case network = "网络访问"
+
+    var id: Self { self }
+}
+
+struct OrganizerExclusion: Codable, Equatable, Identifiable {
+    let scope: OrganizerExclusionScope
+    let path: String
+    let directory: Bool
+
+    var id: String { "\(scope.rawValue):\(path)" }
+
+    func contains(_ path: String) -> Bool {
+        self.path == path || (directory && path.hasPrefix(descendantPrefix))
+    }
+
+    private var descendantPrefix: String { path.hasSuffix("/") ? path : path + "/" }
+}
+
+struct OrganizerRemainsExclusion: Codable, Equatable, Identifiable {
+    let id: String
+    let name: String
+}
+
+struct OrganizerPreferences: Codable, Equatable {
+    static let key = "organizerPreferences"
+
+    var locations: [String] = []
+    var exclusions: [OrganizerExclusion] = []
+    private var excludedRemains: [OrganizerRemainsExclusion]?
+    var showSystemApps = false
+    var expertMode = false
+    var showRemovalSummary = true
+    var remindUnused = false
+    var showMenuBar = false
+    private var trashReviewEnabled: Bool?
+    private var startupVolumeInstallers: Bool?
+    var appearance: OrganizerAppearance = .automatic
+    var removal: OrganizerRemoval = .trash
+    var unusedAge: OrganizerUnusedAge = .threeMonths
+
+    var watchesTrash: Bool {
+        get { trashReviewEnabled ?? false }
+        set { trashReviewEnabled = newValue }
+    }
+
+    var searchesSystemFolders: Bool {
+        get { startupVolumeInstallers ?? false }
+        set { startupVolumeInstallers = newValue ? true : nil }
+    }
+
+    var remainsExclusions: [OrganizerRemainsExclusion] {
+        get { excludedRemains ?? [] }
+        set { excludedRemains = newValue.isEmpty ? nil : newValue }
+    }
+
+    func excludesRemains(_ sourceID: String) -> Bool {
+        remainsExclusions.contains { $0.id == sourceID }
+    }
+
+    static func load() -> Self {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let stored = try? JSONDecoder().decode(Self.self, from: data) else { return .init() }
+        return stored
+    }
+
+    func save() {
+        if let data = try? JSONEncoder().encode(self) { UserDefaults.standard.set(data, forKey: Self.key) }
+    }
+
+    func exclusions(in scope: OrganizerExclusionScope) -> [OrganizerExclusion] {
+        exclusions.filter { $0.scope == scope }
+    }
+
+    func excludes(_ url: URL, in scope: OrganizerExclusionScope) -> Bool {
+        let path = url.path
+        let normalized: String
+        if path.hasPrefix("/private/var/folders/") {
+            normalized = scope == .applications ? Self.removalPath(url) : Self.canonical(url)
+        } else {
+            normalized = path
+        }
+        return exclusions.contains { $0.scope == scope && ($0.contains(path) || $0.contains(normalized)) }
+    }
+
+    func mayRemove(_ url: URL) -> Bool {
+        let path = Self.removalPath(url)
+        return !exclusions(in: .applications).contains { rule in
+            rule.contains(path) || rule.path.hasPrefix(path + "/")
+        }
+    }
+
+    mutating func addLocations(_ urls: [URL]) {
+        let existing = Set(OrganizerScanLocations.builtIn.map(OrganizerScanLocations.expand))
+        for url in urls where (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            let path = Self.canonical(url)
+            if !existing.contains(path), !locations.contains(path) { locations.append(path) }
+        }
+    }
+
+    mutating func addExclusions(_ urls: [URL], in scope: OrganizerExclusionScope) {
+        for url in urls {
+            if scope == .applications, let link = RemovalTarget(symbolicLinkAt: url) {
+                if !exclusions.contains(where: { $0.scope == scope && $0.path == link.url.path }) {
+                    exclusions.append(OrganizerExclusion(scope: scope, path: link.url.path, directory: false))
+                }
+                continue
+            }
+            let canonical = Self.canonical(url)
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: canonical, isDirectory: &isDirectory),
+                  scope == .applications || (isDirectory.boolValue && url.pathExtension.lowercased() == "app"),
+                  !exclusions.contains(where: { $0.scope == scope && $0.path == canonical }) else { continue }
+            exclusions.append(OrganizerExclusion(scope: scope, path: canonical, directory: isDirectory.boolValue))
+        }
+    }
+
+    static func canonical(_ url: URL) -> String { url.standardizedFileURL.resolvingSymlinksInPath().path }
+
+    private static func removalPath(_ url: URL) -> String {
+        RemovalTarget(symbolicLinkAt: url)?.url.path ?? canonical(url)
+    }
+}
+
+enum OrganizerScanLocations {
+    static let builtIn = ["/Applications", "~/Applications", "/System/Applications"]
+    static let automaticAppRoots = [
+        "/System/Library/CoreServices/Applications",
+        "/Library/Input Methods",
+        "~/Library/Input Methods",
+        "~/Library/Application Support/Google/GoogleUpdater",
+        "/Library/Application Support/Google/GoogleUpdater",
+    ]
+    static let applicationIndexRoots = ["~", "/Applications", "/System/Applications"]
+    static var indexedFolders: [String] { applicationIndexRoots.map { "\($0)（Spotlight）" } }
+
+    static func expand(_ path: String) -> String {
+        OrganizerPreferences.canonical(URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
+    }
+}

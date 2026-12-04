@@ -1,0 +1,242 @@
+import Foundation
+import CoreFoundation
+
+extension Scanner {
+    func chromeExtensions(in home: URL) -> [ExtensionRecord] {
+        let root = home.appendingPathComponent("Library/Application Support/Google/Chrome")
+        let fm = FileManager.default
+        guard FileIdentity(root)?.isDirectory == true else { return [] }
+        let profiles = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [], options: [.skipsHiddenFiles])) ?? []
+        var items: [ExtensionRecord] = []
+        for profile in profiles {
+            guard let profileTarget = RemovalTarget(profile), profileTarget.identity.isDirectory else { continue }
+            let extensions = profile.appendingPathComponent("Extensions")
+            guard FileIdentity(extensions)?.isDirectory == true else { continue }
+            let folders = (try? fm.contentsOfDirectory(at: extensions, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+            if folders.isEmpty { continue }
+            let preferences = ["Secure Preferences", "Preferences"].compactMap { name in
+                (chromiumJSON(at: profile.appendingPathComponent(name))["extensions"] as? [String: Any])?["settings"] as? [String: [String: Any]]
+            }
+            for folder in folders {
+                let id = folder.lastPathComponent
+                guard isChromiumExtensionID(id), let record = preferences.lazy.compactMap({ $0[id] }).first,
+                      let path = record["path"] as? String else { continue }
+                let relative = path.hasPrefix(extensions.path + "/")
+                    ? String(path.dropFirst(extensions.path.count + 1)) : path
+                let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
+                guard parts.count == 2, parts[0] == id, ![".", "..", ""].contains(parts[1]) else { continue }
+                let version = folder.appendingPathComponent(String(parts[1]))
+                guard FileIdentity(version)?.isDirectory == true,
+                      let name = chromiumExtensionName(in: version, fallback: id) else { continue }
+                let location = record["location"] as? Int
+                let pagePath = location == 5 || location == 10 ? "chrome://extensions/" : "chrome://extensions/?id=\(id)"
+                guard let page = URL(string: pagePath) else { continue }
+                let browser = ExtensionRecord.Browser(product: .chrome, context: profile.lastPathComponent,
+                                                      page: page, enabled: chromiumPreferenceEnabled(record),
+                                                      profile: profileTarget)
+                items.append(ExtensionRecord(name: name, path: folder, kind: .browser,
+                                             size: chromiumExtensionSize(folder, profile: profile), browser: browser))
+            }
+        }
+        return items
+    }
+
+    func operaExtensions(in home: URL) -> [ExtensionRecord] {
+        let product = ExtensionRecord.Browser.Product.opera
+        let profile = home.appendingPathComponent("Library/Application Support/\(product.bundleID)")
+        let root = profile.appendingPathComponent("Extensions")
+        let fm = FileManager.default
+        let directoryKeys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        func isDirectory(_ url: URL) -> Bool {
+            guard let values = try? url.resourceValues(forKeys: directoryKeys) else { return false }
+            return values.isDirectory == true && values.isSymbolicLink == false
+        }
+        guard isDirectory(profile), isDirectory(root),
+              let folders = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(directoryKeys),
+                                                        options: [.skipsHiddenFiles]) else { return [] }
+        return folders.compactMap { folder in
+            let id = folder.lastPathComponent
+            guard isChromiumExtensionID(id), isDirectory(folder),
+                  let versions = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(directoryKeys),
+                                                             options: [.skipsHiddenFiles]) else { return nil }
+            let newestFirst = versions.sorted { $0.lastPathComponent.compare($1.lastPathComponent, options: .numeric) == .orderedDescending }
+            for version in newestFirst where isDirectory(version) {
+                let manifest = version.appendingPathComponent("manifest.json")
+                guard let values = try? manifest.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                      values.isRegularFile == true, values.isSymbolicLink == false,
+                      let name = chromiumExtensionName(in: version, fallback: id), !name.isEmpty else { continue }
+                let browser = ExtensionRecord.Browser(product: product, context: "", page: URL(string: "opera:extensions"))
+                return ExtensionRecord(name: name, path: folder, kind: .browser,
+                                       size: chromiumExtensionSize(folder, profile: profile), browser: browser)
+            }
+            return nil
+        }
+    }
+
+    func firefoxExtensions(in home: URL) -> [ExtensionRecord] {
+        let root = home.appendingPathComponent("Library/Application Support/Firefox")
+        guard let page = URL(string: "about:addons") else { return [] }
+
+        return firefoxProfiles(in: root).flatMap { profile in
+            let path = profile.target.url
+            let cached = firefoxAddons(path.appendingPathComponent("addons.json"))
+            let installed = firefoxAddons(path.appendingPathComponent("extensions.json"))
+            let states = installed.reduce(into: [String: Bool]()) { states, addon in
+                if let id = addon["id"] as? String, let enabled = addon["active"] as? Bool,
+                   addon["visible"] as? Bool != false {
+                    states[id] = enabled
+                }
+            }
+            let directory = path.appendingPathComponent("extensions")
+            var seen = Set<URL>()
+            return cached.compactMap { addon -> ExtensionRecord? in
+                guard let id = addon["id"] as? String, !id.isEmpty, id != ".", id != "..",
+                      !id.contains("/"), !id.contains("\0"),
+                      let name = extensionName(addon["name"]) else { return nil }
+                let candidate = directory.appendingPathComponent("\(id).xpi", isDirectory: false)
+                guard candidate.resolvingSymlinksInPath().path == candidate.path,
+                      (try? candidate.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                      seen.insert(candidate).inserted else { return nil }
+                let browser = ExtensionRecord.Browser(product: .firefox, context: profile.name, page: page,
+                                                      enabled: states[id], profile: profile.target)
+                return ExtensionRecord(name: name, path: candidate, kind: .browser,
+                                       size: allocatedSize(candidate), browser: browser)
+            }
+        }
+    }
+
+    func safariExtensions(in apps: [AppRecord]) -> [ExtensionRecord] {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        return apps.flatMap { app in
+            app.installations.flatMap { installation -> [ExtensionRecord] in
+                let appPath = installation.path
+                let folder = appPath.appendingPathComponent("Contents/PlugIns")
+                guard folder.resolvingSymlinksInPath().path == folder.path,
+                      let entries = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys),
+                                                               options: [.skipsHiddenFiles]) else { return [] }
+                let appName = appPath == app.path ? app.name
+                    : localizedAppName(appPath) ?? appPath.deletingPathExtension().lastPathComponent
+                let browser = ExtensionRecord.Browser(product: .safari, context: appName, containingApp: appPath)
+                return entries.compactMap { path in
+                    guard path.pathExtension == "appex", let values = try? path.resourceValues(forKeys: keys),
+                          values.isDirectory == true, values.isSymbolicLink == false,
+                          let bundle = Bundle(url: path),
+                          let info = bundle.infoDictionary?["NSExtension"] as? [String: Any],
+                          let point = info["NSExtensionPointIdentifier"] as? String, point.hasPrefix("com.apple.Safari."),
+                          let name = localizedAppName(path, keys: ["CFBundleDisplayName"])
+                            ?? extensionName(bundle.object(forInfoDictionaryKey: "CFBundleDisplayName")) else { return nil }
+                    return ExtensionRecord(name: name, path: path, kind: .browser, size: 0, browser: browser)
+                }
+            }
+        }
+    }
+
+    private func firefoxProfiles(in root: URL) -> [(name: String, target: RemovalTarget)] {
+        let file = root.appendingPathComponent("profiles.ini")
+        guard let contents = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        var profiles: [[String: String]] = []
+        var isProfile = false
+        for line in contents.components(separatedBy: .newlines) {
+            let field = line.trimmingCharacters(in: .whitespaces)
+            if field.hasPrefix("[") {
+                isProfile = field.hasPrefix("[Profile") && field.hasSuffix("]")
+                    && Int(field.dropFirst("[Profile".count).dropLast()) != nil
+                if isProfile { profiles.append([:]) }
+            } else if isProfile, let separator = field.firstIndex(of: "=") {
+                let key = field[..<separator].trimmingCharacters(in: .whitespaces)
+                let value = field[field.index(after: separator)...].trimmingCharacters(in: .whitespaces)
+                profiles[profiles.count - 1][key] = value
+            }
+        }
+        let root = root.resolvingSymlinksInPath()
+        var seen = Set<URL>()
+        return profiles.compactMap { profile in
+            guard let relative = profile["Path"], !relative.isEmpty, !relative.hasPrefix("/"),
+                  profile["IsRelative"] != "0" else { return nil }
+            let path = root.appendingPathComponent(relative).resolvingSymlinksInPath()
+            guard path.path.hasPrefix(root.path + "/"),
+                  let target = RemovalTarget(path), target.identity.isDirectory,
+                  seen.insert(path).inserted else { return nil }
+            return (extensionName(profile["Name"]) ?? path.lastPathComponent, target)
+        }
+    }
+
+    private func firefoxAddons(_ url: URL) -> [[String: Any]] {
+        guard let addons = extensionJSON(at: url)["addons"] as? [Any] else { return [] }
+        return addons.compactMap { $0 as? [String: Any] }
+    }
+
+    private func extensionJSON(at url: URL) -> [String: Any] {
+        guard let data = try? Data(contentsOf: url) else { return [:] }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+    }
+
+    private func isChromiumExtensionID(_ id: String) -> Bool {
+        id.utf8.count == 32 && id.utf8.allSatisfy { (97...112).contains($0) }
+    }
+
+    private func chromiumExtensionName(in version: URL, fallback id: String) -> String? {
+        let manifest = chromiumJSON(at: version.appendingPathComponent("manifest.json"))
+        guard let name = manifest["name"] as? String else { return nil }
+        guard name.hasPrefix("__MSG_"), name.hasSuffix("__"), name.count > 8 else { return name }
+        let key = String(name.dropFirst(6).dropLast(2))
+        let locales = [manifest["default_locale"] as? String, "en", "en_US", "zh_CN"].compactMap { $0 }
+        for locale in locales where !locale.isEmpty && locale.utf8.allSatisfy({
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 95
+        }) {
+            let messages = chromiumJSON(at: version.appendingPathComponent("_locales/\(locale)/messages.json"))
+            let message = messages.first { $0.key.caseInsensitiveCompare(key) == .orderedSame }
+            if let localized = (message?.value as? [String: Any])?["message"] as? String { return localized }
+        }
+        return id
+    }
+
+    private func chromiumExtensionSize(_ folder: URL, profile: URL) -> Int64 {
+        let id = folder.lastPathComponent
+        let storage = [
+            "Local Extension Settings/\(id)",
+            "Sync Extension Settings/\(id)",
+            "Managed Extension Settings/\(id)",
+            "IndexedDB/chrome-extension_\(id)_0.indexeddb.leveldb",
+            "IndexedDB/chrome-extension_\(id)_0.indexeddb.blob",
+        ]
+        return storage.reduce(allocatedSize(folder)) { total, relative in
+            let path = profile.appendingPathComponent(relative)
+            return total + (FileIdentity(path) == nil ? 0 : allocatedSize(path))
+        }
+    }
+
+    private func chromiumJSON(at url: URL) -> [String: Any] {
+        guard FileIdentity(url)?.isDirectory == false else { return [:] }
+        return extensionJSON(at: url)
+    }
+
+    private func chromiumPreferenceEnabled(_ record: [String: Any]) -> Bool? {
+        func integer(_ value: Any?) -> Int? {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number == NSNumber(value: number.intValue) else { return nil }
+            return number.intValue
+        }
+        if let reasons = record["disable_reasons"] as? [Any] {
+            guard reasons.allSatisfy({ integer($0).map { $0 > 0 } == true }) else { return nil }
+            return reasons.isEmpty
+        }
+        let mask = integer(record["disable_reasons"])
+        if record["disable_reasons"] != nil, mask.map({ $0 >= 0 }) != true { return nil }
+        if let mask, mask > 0 { return false }
+        if let state = record["state"] {
+            switch integer(state) {
+            case 0: return false
+            case 1: return true
+            default: return nil
+            }
+        }
+        return mask == 0 ? true : nil
+    }
+
+    private func extensionName(_ value: Any?) -> String? {
+        guard let name = value as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return name
+    }
+}

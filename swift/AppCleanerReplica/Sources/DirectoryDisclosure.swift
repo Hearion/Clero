@@ -1,0 +1,115 @@
+import Foundation
+import SwiftUI
+
+struct DirectoryEntry: Identifiable, Sendable {
+    let url: URL
+    let isDirectory: Bool
+    let isLink: Bool
+    let isPackage: Bool
+    let isRegularFile: Bool
+
+    var id: URL { url }
+    var name: String { url.lastPathComponent }
+    var canQuickLook: Bool { !isLink && (isRegularFile || isDirectory) }
+
+    static func readContents(of directory: URL, expectedIdentity: FileIdentity? = nil) throws -> [Self] {
+        guard let identity = FileIdentity(directory), identity.isDirectory,
+              expectedIdentity == nil || expectedIdentity == identity,
+              try directory.resourceValues(forKeys: [.isPackageKey]).isPackage != true else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey, .isRegularFileKey]
+        var rootError: Error?
+        guard let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: Array(keys),
+                                                              errorHandler: { url, error in
+            guard url.path == directory.path else { return true }
+            rootError = error
+            return false
+        }) else { throw CocoaError(.fileReadUnknown) }
+        var contents: [Self] = []
+        for case let url as URL in enumerator {
+            try Task.checkCancellation()
+            guard let values = try? url.resourceValues(forKeys: keys) else { continue }
+            let entry = Self(url: url, isDirectory: values.isDirectory == true,
+                             isLink: values.isSymbolicLink == true, isPackage: values.isPackage == true,
+                             isRegularFile: values.isRegularFile == true)
+            if entry.isPackage || entry.isLink { enumerator.skipDescendants() }
+            contents.append(entry)
+        }
+        if let rootError { throw rootError }
+        guard FileIdentity(directory) == identity else { throw CocoaError(.fileReadUnknown) }
+        return contents
+    }
+}
+
+struct DirectoryDisclosure<Label: View>: View {
+    let url: URL
+    var expectedIdentity: FileIdentity? = nil
+    var showsPaths = false
+    @ViewBuilder let label: () -> Label
+    @State private var expanded = false
+    @State private var listing: Result<[DirectoryEntry], Error>?
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            if expanded {
+                contents.task(id: expectedIdentity) {
+                    listing = nil
+                    let worker = Task.detached(priority: .userInitiated) { [url, expectedIdentity] in
+                        try DirectoryEntry.readContents(of: url, expectedIdentity: expectedIdentity)
+                    }
+                    let result = await withTaskCancellationHandler {
+                        await worker.result
+                    } onCancel: {
+                        worker.cancel()
+                    }
+                    if !Task.isCancelled { listing = result }
+                }
+            }
+        } label: {
+            label()
+        }
+    }
+
+    @ViewBuilder private var contents: some View {
+        switch listing {
+        case .none:
+            ProgressView().controlSize(.mini).accessibilityLabel("正在读取文件夹")
+        case .failure:
+            Text("无法读取此文件夹。").font(.caption).foregroundStyle(.secondary)
+        case .success(let entries):
+            if entries.isEmpty {
+                Text("空文件夹").font(.caption).foregroundStyle(.secondary)
+            } else {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(entries) { entry in DirectoryEntryRow(entry: entry, showsPath: showsPaths) }
+                }
+            }
+        }
+    }
+}
+
+private struct DirectoryEntryRow: View {
+    let entry: DirectoryEntry
+    let showsPath: Bool
+
+    var body: some View {
+        Label {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.name)
+                if showsPath {
+                    Text(entry.url.path).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .lineLimit(1)
+            .truncationMode(.middle)
+        } icon: {
+            Image(systemName: entry.isLink ? "link" : entry.isPackage ? "shippingbox" : entry.isDirectory ? "folder" : "doc")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+        }
+        .font(.callout)
+        .help(entry.url.path)
+        .modifier(FileInspectionRow(url: entry.url, allowsPreview: entry.canQuickLook) { EmptyView() })
+    }
+}
