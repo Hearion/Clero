@@ -137,7 +137,8 @@ final class UpdateAppcast: NSObject, XMLParserDelegate {
             throw UpdateFailure("更新订阅缺少此应用要求的标识符。")
         }
 
-        var best: (UpdateVersion, UpdateRelease)?
+        var best: (version: UpdateVersion, release: UpdateRelease)?
+        var bestWithinAutoupdate: (version: UpdateVersion, release: UpdateRelease)?
         let installedBuild = installedBuild.trimmingCharacters(in: .whitespacesAndNewlines)
         for item in reader.available {
             guard !item.isInformational(for: installedBuild, version: installed),
@@ -146,19 +147,26 @@ final class UpdateAppcast: NSObject, XMLParserDelegate {
                   allowed(installed, minimum: item.fields["minimumUpdateVersion"], maximum: nil) else { continue }
             let hardware = item.fields["hardwareRequirements", default: ""]
             guard hardware.isEmpty || (hardware == "arm64" && host.appleSilicon) else { continue }
+            let meetsAutoupdateVersion = allowed(installed, minimum: item.fields["minimumAutoupdateVersion"], maximum: nil)
             for enclosure in item.enclosures {
                 let os = enclosure["os", default: ""].lowercased()
                 guard enclosure["deltaFrom"] == nil, ["", "macos", "osx"].contains(os),
                       let build = enclosure["version"] ?? item.fields["version"],
                       let version = UpdateVersion(build) else { continue }
-                if best.map({ $0.0 < version }) ?? true {
-                    let name = enclosure["shortVersionString"] ?? item.fields["shortVersionString"] ?? build
-                    best = (version, UpdateRelease(version: name, build: build, published: item.date))
+                let name = enclosure["shortVersionString"] ?? item.fields["shortVersionString"] ?? build
+                let release = UpdateRelease(version: name, build: build, published: item.date)
+                if best.map({ $0.version < version }) ?? true {
+                    best = (version, release)
+                }
+                if meetsAutoupdateVersion, version > installed, bestWithinAutoupdate.map({ $0.version < version }) ?? true {
+                    bestWithinAutoupdate = (version, release)
                 }
             }
         }
+        // Sparkle prefers a newer release within the autoupdate threshold, then considers major upgrades.
+        if let bestWithinAutoupdate { return .available(bestWithinAutoupdate.release) }
         guard let best else { return .application("更新订阅未列出适用于这台 Mac 的正式版本。") }
-        return best.0 > installed ? .available(best.1) : .current
+        return best.version > installed ? .available(best.release) : .current
     }
 
     private static func allowed(_ version: UpdateVersion, minimum: String?, maximum: String?) -> Bool {

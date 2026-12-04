@@ -87,6 +87,7 @@ enum DefaultApplicationInventory {
         var seen = Set<String>()
         var readTypes: [UTTagClass: [String: UTType]] = [:]
         var fileTypes: [UTType: [String: UTType]] = [:]
+        let osType = UTTagClass(rawValue: "com.apple.ostype")
         func filenameType(_ alias: String, conformingTo supertype: UTType) -> UTType? {
             if let known = fileTypes[supertype]?[alias] { return known }
             guard let type = UTType(filenameExtension: alias, conformingTo: supertype) else { return nil }
@@ -116,7 +117,7 @@ enum DefaultApplicationInventory {
                 var supported = (document["LSItemContentTypes"] as? [String] ?? []).compactMap { UTType($0) }
                 let legacyTags: [(UTTagClass, [String])] = [
                     (.mimeType, document["CFBundleTypeMIMETypes"] as? [String] ?? []),
-                    (UTTagClass(rawValue: "com.apple.ostype"), document["CFBundleTypeOSTypes"] as? [String] ?? []),
+                    (osType, document["CFBundleTypeOSTypes"] as? [String] ?? []),
                 ]
                 for (tagClass, values) in legacyTags where supported.isEmpty {
                     supported = values.compactMap { tag in
@@ -125,6 +126,15 @@ enum DefaultApplicationInventory {
                         guard let type = UTType(tag: tag, tagClass: tagClass, conformingTo: nil) else { return nil }
                         readTypes[tagClass, default: [:]][tag] = type
                         return type
+                    }
+                    // A legacy OSType can narrow a type whose filename extensions identify the broader type.
+                    // File-based choices belong to that broader type when every alias resolves to it.
+                    if tagClass == osType, supported.count == 1, let legacyType = supported.first,
+                       (legacyType.tags[.filenameExtension] ?? []).isEmpty,
+                       let suffix = aliases.first, let extensionType = filenameType(suffix, conformingTo: .data),
+                       extensionType.isDeclared, extensionType != legacyType, legacyType.conforms(to: extensionType),
+                       aliases.allSatisfy({ filenameType($0, conformingTo: .data) == extensionType }) {
+                        supported = [extensionType]
                     }
                 }
 

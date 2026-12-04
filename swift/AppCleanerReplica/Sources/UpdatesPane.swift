@@ -390,7 +390,7 @@ struct UpdatesPane: View {
                 LabeledContent("更新来源", value: row.origin)
                 if !row.installed.isEmpty { LabeledContent("当前版本", value: row.installed) }
                 if let release = row.finding.release {
-                    LabeledContent("最新版本", value: release.version)
+                    LabeledContent("可用版本", value: release.version)
                     if let build = release.build { LabeledContent("构建版本", value: build) }
                     if let date = release.published {
                         LabeledContent("更新日期", value: date.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh-Hans"))))
@@ -424,7 +424,7 @@ struct UpdatesPane: View {
 
     private func status(_ finding: UpdateFinding) -> String {
         switch finding {
-        case let .available(release): return "最新版本 \(release.version)"
+        case let .available(release): return "可更新至 \(release.version)"
         case .current: return "已是最新"
         case .application: return "在应用内检查"
         case .failed: return "检查失败"

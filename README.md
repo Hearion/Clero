@@ -25,6 +25,13 @@ zsh tools/run-app-discovery-tests.sh
 zsh tools/run-trash-assistant-recovery-test.sh
 zsh tools/run-startup-source-tests.sh
 zsh tools/run-removal-history-tests.sh
+zsh tools/run-default-application-inventory-tests.sh
+zsh tools/run-leftover-attribution-tests.sh
+
+mkdir -p build
+xcrun swiftc -parse-as-library swift/AppCleanerReplica/Sources/UpdateAppcast.swift \
+  tools/update-appcast-tests.swift -o build/update-appcast-tests
+build/update-appcast-tests
 ```
 
 后台助手回归在临时 HFS+ 测试卷上验证 Launch Services 接力，结束后卸载并移除该卷。 恢复回归分别使用临时 APFS 和 HFS+ 测试卷。启动项回归只注册专用夹具。

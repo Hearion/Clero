@@ -46,7 +46,7 @@ struct RemainsOrigin: Hashable {
         var parent = identifier
         while let separator = parent.lastIndex(of: ".") {
             parent.removeSubrange(separator...)
-            guard isServiceIdentifier(parent) else { break }
+            guard isServiceIdentifier(parent) || isShortPreferenceIdentifier(parent) else { break }
             ancestors.append(parent)
         }
         return ancestors
