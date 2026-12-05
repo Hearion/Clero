@@ -1,7 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-source_dir=swift/AppCleanerReplica
+source_dir=swift/Clero
 remains_source=${1:-$source_dir/Sources/RemainsPane.swift}
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 module_cache="$PWD/build/leftover-attribution/module-cache"

@@ -1,7 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SOURCE_DIR=swift/AppCleanerReplica
+SOURCE_DIR=swift/Clero
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 mkdir -p build/scanner-location-module-cache
 FIXTURES=$(mktemp -d "$PWD/build/.scanner-location-tests.XXXXXX")

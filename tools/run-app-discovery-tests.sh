@@ -1,7 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SOURCE_DIR=swift/AppCleanerReplica
+SOURCE_DIR=swift/Clero
 MAIN_SOURCE=${1:-$SOURCE_DIR/Sources/Main.swift}
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 mkdir -p build/app-discovery-module-cache

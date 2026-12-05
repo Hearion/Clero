@@ -8,6 +8,6 @@ trap 'rm -rf "$TMP"' EXIT
 # compiled together.
 cp tools/extension-tracking-tests.swift "$TMP/main.swift"
 xcrun --sdk macosx swiftc -sdk "$SDK" -O \
-    swift/AppCleanerReplica/Sources/ExtensionNewestTracking.swift "$TMP/main.swift" \
+    swift/Clero/Sources/ExtensionNewestTracking.swift "$TMP/main.swift" \
     -o "$TMP/extension-tracking-tests"
 "$TMP/extension-tracking-tests"

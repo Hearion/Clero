@@ -2,18 +2,25 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-source_dir="$PWD/swift/AppCleanerReplica"
+source_dir="$PWD/swift/Clero"
 sdk=$(xcrun --sdk macosx --show-sdk-path)
-mkdir -p build
-fixture=$(mktemp -d "$PWD/build/.trash-assistant-test.XXXXXX")
+# The fixture lives outside the project: a new volume mounted below a protected folder such as
+# ~/Desktop cannot use its Trash.
+fixture_root="$HOME/Library/Caches/clero-tests"
+mkdir -p "$fixture_root"
+fixture=$(mktemp -d "$fixture_root/trash-assistant-test.XXXXXX")
 mount="$fixture/volume"
 parent="$fixture/Receiver.app"
-assistant="$parent/Contents/Library/LoginItems/AppCleanerTrashAssistant.app"
+assistant="$parent/Contents/Library/LoginItems/CleroTrashAssistant.app"
 parent_id="local.clero.test.receiver.${fixture##*.}"
 assistant_id="$parent_id.assistant"
 assistant_pid=
 registered=0
 mounted=0
+
+detach() {
+    hdiutil detach "$1" >/dev/null 2>&1 || hdiutil detach -force "$1" >/dev/null
+}
 
 cleanup() {
     if [[ "$registered" == 1 ]] && ! "$parent/Contents/MacOS/Fixture" --unregister; then
@@ -24,7 +31,7 @@ cleanup() {
         kill "$assistant_pid" 2>/dev/null || true
         wait "$assistant_pid" 2>/dev/null || true
     fi
-    if [[ "$mounted" == 1 ]] && ! hdiutil detach "$mount" >/dev/null; then
+    if [[ "$mounted" == 1 ]] && ! detach "$mount"; then
         print -u2 "Fixture preserved at $fixture because its volume is still mounted"
         return 1
     fi
@@ -39,12 +46,27 @@ cp "$source_dir"/Sources/*.swift "$fixture/src/"
 # The Service Management calls, watcher, inspection, and handoff are production code.
 sed -i '' '/^@main$/,$d' "$fixture/src/Main.swift"
 sed -i '' 's|serviceRoots + darwinServiceRoots() {|[(TrashAssistantFixture.preferencesFolder.path, "偏好设置")] {|' "$fixture/src/Main.swift"
-sed -i '' "s/local\.appcleaner\.replica\.trashassistant/$assistant_id/g" "$fixture/src/BackgroundAssistantService.swift"
+sed -i '' "s/local\.clero\.trashassistant/$assistant_id/g" "$fixture/src/BackgroundAssistantService.swift"
 sed -i '' 's|let home = FileManager.default.homeDirectoryForCurrentUser|let home = TrashAssistantFixture.root|' "$fixture/src/RemovalHistory.swift"
 sed -i '' 's/\[Location(folder: Self.folder)\] + Self.externalLocations()/[Location(folder: TrashAssistantFixture.trash)]/' "$fixture/src/AppRemovalReview.swift"
 sed -i '' '/notice.orderFrontRegardless()/d' "$fixture/src/TrashAssistant.swift"
 sed -i '' -e 's/let base = URL(fileURLWithFileSystemRepresentation: path, isDirectory: true, relativeTo: nil)/let base = TrashAssistantFixture.root/' \
     -e '/^            \.resolvingSymlinksInPath()$/d' "$fixture/src/TrashAssistantHandoff.swift"
+# A pattern that stops matching would leave the test on the real history, Trash, or ticket folder.
+isolated() {
+    grep -qF -- "$2" "$fixture/src/$1" || { print -u2 "Fixture isolation no longer applies to $1: $2"; exit 1; }
+}
+isolated Main.swift '[(TrashAssistantFixture.preferencesFolder.path, "偏好设置")] {'
+isolated BackgroundAssistantService.swift "\"$assistant_id\""
+isolated RemovalHistory.swift 'let home = TrashAssistantFixture.root'
+isolated AppRemovalReview.swift '[Location(folder: TrashAssistantFixture.trash)]'
+isolated TrashAssistantHandoff.swift 'let base = TrashAssistantFixture.root'
+if grep -qF 'notice.orderFrontRegardless()' "$fixture/src/TrashAssistant.swift" ||
+   grep -q '^@main$' "$fixture/src/Main.swift" ||
+   grep -A1 -F 'let base = TrashAssistantFixture.root' "$fixture/src/TrashAssistantHandoff.swift" | grep -qF resolvingSymlinksInPath; then
+    print -u2 "Fixture isolation left production entry points in place"
+    exit 1
+fi
 cat tools/trash-assistant-recovery-test.swift >> "$fixture/src/TrashAssistant.swift"
 
 xcrun --sdk macosx clang -isysroot "$sdk" -Wno-deprecated-declarations \

@@ -2,15 +2,22 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-source_dir=swift/AppCleanerReplica
+source_dir=swift/Clero
 sdk=$(xcrun --sdk macosx --show-sdk-path)
-mkdir -p build
-fixture=$(mktemp -d "$PWD/build/.browser-extension-tests.XXXXXX")
+# The fixture lives outside the project: a new volume mounted below a protected folder such as
+# ~/Desktop cannot use its Trash.
+fixture_root="$HOME/Library/Caches/clero-tests"
+mkdir -p "$fixture_root"
+fixture=$(mktemp -d "$fixture_root/browser-extension-tests.XXXXXX")
 mount="$fixture/volume"
 mounted=0
 
+detach() {
+    hdiutil detach "$1" >/dev/null 2>&1 || hdiutil detach -force "$1" >/dev/null
+}
+
 cleanup() {
-    if [[ "$mounted" == 1 ]] && ! hdiutil detach "$mount" >/dev/null; then
+    if [[ "$mounted" == 1 ]] && ! detach "$mount"; then
         print -u2 "Fixture preserved at $fixture because its volume is still mounted"
         return 1
     fi

@@ -112,7 +112,7 @@ private final class RelayFixtureReceiver: NSObject, NSApplicationDelegate {
 
 @main
 enum TrashAssistantFixture {
-    private static var isAssistant: Bool { Bundle.main.bundleURL.lastPathComponent == "AppCleanerTrashAssistant.app" }
+    private static var isAssistant: Bool { Bundle.main.bundleURL.lastPathComponent == "CleroTrashAssistant.app" }
     static var root: URL {
         var url = Bundle.main.bundleURL
         for _ in 0..<(isAssistant ? 5 : 1) { url.deleteLastPathComponent() }

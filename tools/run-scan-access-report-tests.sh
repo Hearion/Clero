@@ -9,6 +9,6 @@ trap 'find "$fixture" -depth -delete' EXIT
 mkdir "$fixture/roots"
 
 xcrun --sdk macosx swiftc -swift-version 6 -module-cache-path "$module_cache" \
-    swift/AppCleanerReplica/Sources/ScanAccessReport.swift tools/scan-access-report-tests.swift \
+    swift/Clero/Sources/ScanAccessReport.swift tools/scan-access-report-tests.swift \
     -o "$fixture/test"
 "$fixture/test" "$fixture/roots"

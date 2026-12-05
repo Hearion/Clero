@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-source_dir=swift/AppCleanerReplica
+source_dir=swift/Clero
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 mkdir -p build/startup-source-module-cache
 fixture=$(mktemp -d "$PWD/build/.startup-source-tests.XXXXXX")
