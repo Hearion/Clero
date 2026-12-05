@@ -1,13 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="cover" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
-      <stop stop-color="#668DF7"/>
-      <stop offset="1" stop-color="#264EC4"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F0F0F2"/>
     </linearGradient>
   </defs>
-  <rect x="72" y="72" width="880" height="880" rx="224" fill="url(#cover)"/>
-  <path d="M672 338H447a123 123 0 0 0-123 123v102a123 123 0 0 0 123 123h225"
-        fill="none" stroke="#F5F8FF" stroke-width="73" stroke-linecap="round"/>
-  <path d="M504 461h182M504 563h136"
-        fill="none" stroke="#BCD1FF" stroke-width="55" stroke-linecap="round"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="101" y="101" width="822" height="822" rx="184" fill="none" stroke="#000000" stroke-opacity="0.07" stroke-width="2"/>
+  <path d="M 532.0 344.0 L 390.0 344.0 A 96.0 96.0 0 0 0 294.0 440.0 L 294.0 636.0 A 96.0 96.0 0 0 0 390.0 732.0 L 586.0 732.0 A 96.0 96.0 0 0 0 682.0 636.0 L 682.0 494.0" fill="none" stroke="#0A0A0A" stroke-width="70.0" stroke-linecap="butt" stroke-linejoin="round"/>
+  <path d="M 616.0 296.0 L 634.0 296.0 A 96.0 96.0 0 0 1 730.0 392.0 L 730.0 410.0" fill="none" stroke="#0A0A0A" stroke-width="70.0" stroke-linecap="butt" stroke-linejoin="round"/>
 </svg>

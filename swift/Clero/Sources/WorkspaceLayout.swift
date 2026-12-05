@@ -21,13 +21,48 @@ enum WorkspaceIcons {
 }
 
 @MainActor
+/// The app icon tile without the Dock shadow, which turns into a dark rim when drawn small.
 var cleroBrandIcon: NSImage {
-    if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "png"),
+    if let url = Bundle.main.url(forResource: "BrandIcon", withExtension: "png")
+        ?? Bundle.main.url(forResource: "AppIcon", withExtension: "png"),
        let icon = NSImage(contentsOf: url) {
         return icon
     }
     return NSImage(systemSymbolName: "square.stack.3d.up", accessibilityDescription: "Clero") ?? NSImage()
 }
+
+/// The Clero mark (an app frame opened into a C, its corner lifted away) as a template image,
+/// so it takes the menu bar's and the sidebar's own ink colour. Geometry matches AppIcon.svg.
+let cleroMark: NSImage = {
+    let image = NSImage(size: NSSize(width: 64, height: 64), flipped: true) { rect in
+        let box: CGFloat = 506, origin = CGPoint(x: 259, y: 261)
+        let scale = rect.width / box
+        var transform = AffineTransform(translationByX: -origin.x, byY: -origin.y)
+        transform.append(AffineTransform(scaleByX: scale, byY: scale))
+        let frame = NSBezierPath()
+        frame.move(to: NSPoint(x: 532, y: 344))
+        frame.appendArc(from: NSPoint(x: 294, y: 344), to: NSPoint(x: 294, y: 732), radius: 96)
+        frame.appendArc(from: NSPoint(x: 294, y: 732), to: NSPoint(x: 682, y: 732), radius: 96)
+        frame.appendArc(from: NSPoint(x: 682, y: 732), to: NSPoint(x: 682, y: 494), radius: 96)
+        frame.line(to: NSPoint(x: 682, y: 494))
+        let corner = NSBezierPath()
+        corner.move(to: NSPoint(x: 616, y: 296))
+        corner.appendArc(from: NSPoint(x: 730, y: 296), to: NSPoint(x: 730, y: 410), radius: 96)
+        corner.line(to: NSPoint(x: 730, y: 410))
+        NSColor.black.setStroke()
+        for path in [frame, corner] {
+            path.transform(using: transform)
+            path.lineWidth = 70 * scale
+            path.lineCapStyle = .butt
+            path.lineJoinStyle = .round
+            path.stroke()
+        }
+        return true
+    }
+    image.isTemplate = true
+    image.accessibilityDescription = "Clero"
+    return image
+}()
 
 struct WorkspaceRule: View {
     var body: some View {

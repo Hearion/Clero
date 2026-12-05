@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum PreferencesSection: Hashable, CaseIterable {
-    case general, locations, exclusions, removal, helper, diskAccess, advanced
+    case general, locations, exclusions, removal, helper, diskAccess, updates, advanced
 
     var title: String {
         switch self {
@@ -14,6 +14,7 @@ enum PreferencesSection: Hashable, CaseIterable {
         case .removal: return "移除"
         case .helper: return "提醒与助手"
         case .diskAccess: return "磁盘访问权限"
+        case .updates: return "软件更新"
         case .advanced: return "高级"
         }
     }
@@ -26,6 +27,7 @@ enum PreferencesSection: Hashable, CaseIterable {
         case .removal: return "trash"
         case .helper: return "bell.badge"
         case .diskAccess: return "lock.shield"
+        case .updates: return "arrow.down.circle"
         case .advanced: return "slider.horizontal.3"
         }
     }
@@ -82,6 +84,9 @@ struct PreferencesView: View {
                     case .helper: helper
                     case .diskAccess: page("磁盘访问权限", "Clero 需要读取受保护的文件夹，才能找全关联文件和废纸篓中的项目。") {
                         DiskAccessSettings()
+                    }
+                    case .updates: page("软件更新", "Clero 从 GitHub 发布页获取新版本，下载后校验签名再替换。") {
+                        SoftwareUpdateSettings()
                     }
                     case .advanced: advanced
                     }

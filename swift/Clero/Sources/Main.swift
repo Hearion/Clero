@@ -4120,7 +4120,9 @@ struct Sidebar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 31, height: 31)
+                Image(nsImage: cleroBrandIcon).resizable().interpolation(.high)
+                    .frame(width: 34, height: 34)
+                    .shadow(color: Theme.cardShadow, radius: 3, y: 1)
                     .accessibilityHidden(true)
                 Text("Clero").font(.system(size: 21, weight: .semibold)).tracking(-0.55)
             }
@@ -5373,8 +5375,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         SlimScrollers.install()
         NSApp.setActivationPolicy(.regular)
         store.preferences.appearance.apply()
-        NSApp.applicationIconImage = cleroBrandIcon
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "png"), let dockIcon = NSImage(contentsOf: url) {
+            NSApp.applicationIconImage = dockIcon
+        }
         installMainMenu()
+        SoftwareUpdater.shared.onUpdateFound = { [weak self] release in self?.offerUpdate(release) }
+        // Give the first scan and any disk access prompt a head start before looking for updates.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { SoftwareUpdater.shared.checkInBackgroundIfDue() }
         let root = RootView().environmentObject(store).noFocusRing().buttonStyle(WorkspaceButtonStyle())
         let host = NSHostingView(rootView: root)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 738),
@@ -5535,11 +5542,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             appMenu.addItem(withTitle: "退出 Clero", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
         }
         appMenu.insertItem(withTitle: "关于 Clero", action: #selector(openAbout), keyEquivalent: "", at: 0).target = self
-        appMenu.insertItem(.separator(), at: 1)
-        appMenu.insertItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",", at: 2).target = self
-        appMenu.insertItem(.separator(), at: 3)
-        appMenu.insertItem(withTitle: "隐藏 Clero", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h", at: 4)
-        appMenu.insertItem(.separator(), at: 5)
+        appMenu.insertItem(withTitle: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: "", at: 1).target = self
+        appMenu.insertItem(.separator(), at: 2)
+        appMenu.insertItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",", at: 3).target = self
+        appMenu.insertItem(.separator(), at: 4)
+        appMenu.insertItem(withTitle: "隐藏 Clero", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h", at: 5)
+        appMenu.insertItem(.separator(), at: 6)
 
         let fileMenu = NSMenu(title: "文件")
         let fileItem = NSMenuItem()
@@ -5608,6 +5616,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         store.showPreferences = true
     }
 
+    @objc private func checkForUpdates() {
+        guard canOpenMenuSheet else { return }
+        displayWindow()
+        store.preferencesSection = .updates
+        store.showPreferences = true
+        SoftwareUpdater.shared.check()
+    }
+
+    /// A background check found a newer release. Ask once; the settings page keeps it available later.
+    private func offerUpdate(_ release: SoftwareUpdater.Release) {
+        guard canOpenMenuSheet, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Clero \(release.version) 已发布"
+        alert.informativeText = "你正在使用 \(SoftwareUpdater.currentVersion)。可以现在下载，下载完成后重新启动 Clero 即可完成更新。"
+        alert.icon = NSApp.applicationIconImage
+        alert.addButton(withTitle: "查看更新")
+        alert.addButton(withTitle: "稍后")
+        alert.addButton(withTitle: "跳过此版本")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            displayWindow()
+            store.preferencesSection = .updates
+            store.showPreferences = true
+        case .alertThirdButtonReturn:
+            SoftwareUpdater.shared.skip(release)
+        default:
+            break
+        }
+    }
+
     @objc private func openDiskAccessSettings() {
         guard canOpenMenuSheet else { return }
         displayWindow()
@@ -5625,6 +5663,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(openAbout) || menuItem.action == #selector(openSettings) ||
+            menuItem.action == #selector(checkForUpdates) ||
             menuItem.action == #selector(openDiskAccessSettings) { return canOpenMenuSheet }
         if menuItem.action == #selector(showSelectedPermissions) {
             return canOpenMenuSheet && !store.scanning && store.tab == .applications && store.selectedApp != nil
@@ -5663,7 +5702,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "Clero")
+        let mark = cleroMark.copy() as! NSImage
+        mark.size = NSSize(width: 16, height: 16)
+        item.button?.image = mark
         item.button?.toolTip = "Clero"
         let menu = NSMenu()
         for tab in [Tab.applications, .startup] {

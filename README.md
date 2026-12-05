@@ -53,6 +53,7 @@ Clero 是一款原生 macOS 应用整理工具，用 SwiftUI 和 AppKit 编写�
 | 移除 | 移除方式（移到废纸篓或永久删除）、未使用应用提醒、移除摘要 |
 | 提醒与助手 | 菜单栏入口（关闭主窗口后仍可用）、废纸篓提醒、后台助手 |
 | 磁盘访问权限 | 检查主应用和后台助手的完全磁盘访问权限，并列出无法读取的位置 |
+| 软件更新 | 当前版本、手动检查更新、自动检查开关；下载、校验并重新启动完成更新 |
 | 高级 | 判定“长期未使用”的时长、外观、恢复默认设置 |
 
 没有完全磁盘访问权限时，部分位置无法扫描。Clero 会列出这些位置，授权后可以重新扫描。
@@ -68,9 +69,50 @@ open "build/Clero.app"
 
 构建脚本会生成包含废纸篓后台助手的通用包（Intel 和 Apple Silicon），并在本地签名后做校验。
 
+### 软件更新
+
+Clero 从本仓库 GitHub Releases 的最新正式版获取更新（草稿和预发布版本不算）。开着“自动检查更新”时，启动后每天最多检查一次，发现新版本会弹窗提醒，可以选择查看、稍后或跳过此版本。菜单“Clero → 检查更新…”可以随时手动检查。
+
+安装前会依次检查：
+
+- 下载文件的 SHA-256 与发布附带的 `.sha256` 一致
+- 包内应用的 bundle id 与当前应用一致，且版本号更新
+- `codesign --verify --deep --strict` 通过；当前应用用开发者证书签名时，新版本必须来自同一个 Team ID
+
+全部通过后，点“重新启动以更新”，Clero 退出，由一个小脚本替换原应用并重新打开。替换失败时会放回旧版本。Clero 所在的文件夹必须可写；从隔离位置（App Translocation）运行时不能自动更新。
+
+## 发布新版本
+
+`.github/workflows/release.yml` 负责打包和发布：
+
+```sh
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+推送 `v*` 标签后，工作流会：
+
+1. 把标签里的版本号写进两个 Info.plist，构建号用提交数
+2. 运行 `swift/build.sh` 构建通用包
+3. 生成 `Clero-<版本>.zip` 和对应的 `.sha256`
+4. 创建 GitHub Release，附上这两个文件，并自动生成发布说明
+
+在 Actions 页面手动运行（workflow_dispatch）只打包，产物作为 workflow artifact 下载，不创建 Release。
+
+默认是本地签名（ad hoc），指定要求固定为 bundle id，所以更新后完全磁盘访问权限仍然有效。配置下列仓库 Secrets 后，会改用 Developer ID 签名并公证：
+
+| Secret | 说明 |
+| --- | --- |
+| `MACOS_CERTIFICATE` | Developer ID Application 证书（.p12）的 base64 |
+| `MACOS_CERTIFICATE_PASSWORD` | .p12 的密码 |
+| `APPLE_ID` / `APPLE_TEAM_ID` / `APPLE_APP_PASSWORD` | 公证用的 Apple ID、Team ID 和 App 专用密码 |
+
+注意：从本地签名切换到 Developer ID 后，签名身份变了，用户需要重新授予一次完全磁盘访问权限。并且旧版本（本地签名）可以更新到 Developer ID 版本，但反过来不行。
+
 ## 项目结构
 
 ```
+.github/workflows/release.yml 打包与发布工作流
 swift/
   build.sh                    构建脚本
   Clero/

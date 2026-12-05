@@ -43,6 +43,8 @@ cp "$SOURCE_DIR/Info.plist" "$STAGED_APP/Contents/"
 cp "$STAGED_APP/Contents/MacOS/Clero" "$TRASH_ASSISTANT/Contents/MacOS/"
 cp "$SOURCE_DIR/TrashAssistant-Info.plist" "$TRASH_ASSISTANT/Contents/Info.plist"
 cp "$SOURCE_DIR/AppIcon.png" "$STAGED_APP/Contents/Resources/AppIcon.png"
+# The same tile without the Dock shadow, for small sizes inside the app.
+cp "$SOURCE_DIR/BrandIcon.png" "$STAGED_APP/Contents/Resources/BrandIcon.png"
 # Every size macOS asks for, from the 1024-point master.
 ICONSET="$BUILD_DIR/AppIcon.iconset"
 mkdir "$ICONSET"
