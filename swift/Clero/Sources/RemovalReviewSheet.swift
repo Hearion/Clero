@@ -447,25 +447,17 @@ struct RemoveSheet: View {
     }
 
     private var detailedResult: some View {
-        let succeeded = false
+        // Only shown when something did not finish; a clean run uses `successResult`.
         let lines = store.lastRemoved.split(separator: "\n").map(String.init)
-        let title = store.restoring ? (succeeded ? "恢复完成" : "恢复未全部完成")
-            : resetting ? (succeeded ? "重置完成" : "重置未全部完成")
-            : succeeded ? "移除完成" : "移除未全部完成"
-        let toTrash = !store.restoring && store.previewRemovalMethod != .permanent
+        let title = store.restoring ? "恢复未全部完成" : resetting ? "重置未全部完成" : "移除未全部完成"
         return VStack(spacing: 0) {
             heading(title, subtitle: lines.first,
-                    symbol: succeeded ? "checkmark" : "exclamationmark.triangle",
-                    tone: succeeded ? .success : .warning)
+                    symbol: "exclamationmark.triangle", tone: .warning)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     ForEach(Array(lines.dropFirst().enumerated()), id: \.offset) { _, line in
                         Label(line, systemImage: "info.circle").font(.callout)
                             .foregroundStyle(Theme.inkSecondary).textSelection(.enabled)
-                    }
-                    if succeeded && toTrash {
-                        Label("可在「移除历史」中把这些项目恢复到原位置。", systemImage: "clock.arrow.circlepath")
-                            .font(.callout).foregroundStyle(Theme.inkSecondary)
                     }
                     if store.removalFailures.contains(where: { $0.message == RestoreStatus.trashAccessDenied.rawValue }) {
                         HStack(spacing: 10) {
@@ -517,13 +509,6 @@ struct RemoveSheet: View {
             .frame(maxHeight: .infinity)
             .background(store.removalFailures.isEmpty ? Theme.canvas : Theme.surface)
             SheetFooter {
-                if succeeded && toTrash {
-                    Button("查看移除历史") {
-                        store.showRemove = false
-                        store.tab = .history
-                    }
-                    .buttonStyle(WorkspaceButtonStyle(large: true))
-                }
                 Spacer()
                 if store.canRetryRestore {
                     let title = store.needsRestoreHistorySave && store.previewItemCount == 0 ? "重试保存恢复记录"

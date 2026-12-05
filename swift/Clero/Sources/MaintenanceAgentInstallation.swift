@@ -65,6 +65,28 @@ struct MaintenanceAgentInstallation {
         return "identifier \"\(identifier)\" and (\(alternatives))"
     }
 
+    /// Whether the daemon or its files are on this Mac, whichever Clero build put them there.
+    static var isInstalled: Bool {
+        FileManager.default.fileExists(atPath: config) || FileManager.default.fileExists(atPath: installedHelper)
+    }
+
+    /// Stops the daemon and removes everything the installer wrote. Needs an administrator, like installing.
+    static func uninstall() async throws {
+        let script = """
+        launchctl bootout system/\(name) >/dev/null 2>&1 || :
+        rm -f \(config) \(installedHelper) \(helperDirectory)/.\(name).lock
+        """
+        let literal = script.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+        let result = try await ProcessCommand.run(URL(fileURLWithPath: "/usr/bin/osascript"),
+                                                  arguments: ["-e", "do shell script \"\(literal)\" with administrator privileges"])
+        guard result.status == 0 else {
+            if result.error.hasSuffix("(-128)") { throw Cancelled() }
+            throw CommandFailure("无法移除 Clero 维护代理。\(result.error)")
+        }
+    }
+
     private var arguments: [String] {
         [Self.installedHelper, String(userID), appRequirement]
     }

@@ -2124,7 +2124,8 @@ final class AppStore: ObservableObject {
         case .openWith:
             return defaults.isEmpty ? "文件类型的默认打开方式" : "\(defaults.count) 种文件类型"
         case .maintenance:
-            return tab.subtitle
+            guard let last = maintenance.lastRun.values.max() else { return "\(MaintenanceTask.allCases.count) 项系统维护任务，按需运行" }
+            return "上次维护 " + last.formatted(.relative(presentation: .named))
         case .history:
             let restorable = historyStatuses.values.filter { $0 == .ready }.count
             if removals.isEmpty { return "移除过的项目会记录在这里" }
@@ -5387,6 +5388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var incomingAppDrag: (sequence: Int, files: [URL])?
     private var statusItem: NSStatusItem?
     private var statusPopover: NSPopover?
+    private var statusPopoverClosedAt: Date?
     private var helperPreference: AnyCancellable?
     private var trashNoticePreference: AnyCancellable?
     private var trashNotice: TrashNoticePanel?
@@ -5478,9 +5480,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if store.maintenance.isRunning {
-            store.tab = .maintenance
-            displayWindow()
-            return .terminateCancel
+            let task = store.maintenance.current?.title ?? "维护任务"
+            let alert = NSAlert()
+            alert.messageText = "“\(task)”还在运行"
+            alert.informativeText = "现在退出会中断本批次中尚未完成的任务。已经交给 macOS 的工作（例如 Spotlight 重建索引）会在后台继续。"
+            alert.addButton(withTitle: "继续运行")
+            alert.addButton(withTitle: "退出")
+            if alert.runModal() == .alertFirstButtonReturn {
+                store.tab = .maintenance
+                displayWindow()
+                return .terminateCancel
+            }
+            store.maintenance.cancelStorageRecovery()
         }
         guard store.removalProgress != nil else { return .terminateNow }
         store.stopRemoval()
@@ -5521,7 +5532,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard store.removalProgress != nil else { return !store.maintenance.isRunning || store.preferences.showMenuBar }
+        // A running maintenance batch keeps Clero alive after the window closes; the Dock icon brings it back.
+        guard store.removalProgress != nil else { return true }
         store.stopRemoval()
         return false
     }
@@ -5745,6 +5757,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func toggleStatusPopover() {
         guard let button = statusItem?.button else { return }
+        // A transient popover closes on the mouse-down that hits the status item, before this action runs.
+        // Without this check, clicking the icon to dismiss the popover would open it again.
+        if let statusPopoverClosedAt, Date().timeIntervalSince(statusPopoverClosedAt) < 0.3 { return }
         if statusPopover?.isShown == true {
             statusPopover?.close()
             return
@@ -5782,7 +5797,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func popoverDidClose(_ notification: Notification) {
-        if let popover = notification.object as? NSPopover, popover === statusPopover { statusPopover = nil }
+        if let popover = notification.object as? NSPopover, popover === statusPopover {
+            statusPopover = nil
+            statusPopoverClosedAt = Date()
+        }
     }
 }
 

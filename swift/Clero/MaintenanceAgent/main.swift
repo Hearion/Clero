@@ -5,13 +5,24 @@ import Security
 private actor MaintenanceRunner {
     private let userID: uid_t
     private var running = false
+    private var lastActivity = ContinuousClock.now
 
     init(userID: uid_t) { self.userID = userID }
+
+    /// launchd starts the agent again on the next connection, so it does not need to stay resident.
+    func isIdle(for duration: Duration) -> Bool {
+        !running && ContinuousClock.now - lastActivity >= duration
+    }
+
+    func touch() { lastActivity = .now }
 
     func run(_ operation: MaintenanceAgentService.Operation) async -> (Int32, String) {
         guard !running else { return (-1, "已有维护任务正在执行。") }
         running = true
-        defer { running = false }
+        defer {
+            running = false
+            lastActivity = .now
+        }
         do {
             let result: CommandResult
             switch operation {
@@ -60,6 +71,7 @@ private final class MaintenanceAgent: NSObject, NSXPCListenerDelegate, Maintenan
     }
 
     func ping(reply: @escaping (Int32) -> Void) {
+        Task { await runner.touch() }
         reply(MaintenanceAgentService.version)
     }
 
@@ -86,4 +98,11 @@ let listener = NSXPCListener(machServiceName: MaintenanceAgentService.name)
 listener.setConnectionCodeSigningRequirement(requirement)
 listener.delegate = agent
 listener.resume()
+// Exit after two quiet minutes instead of keeping a root process around for the rest of the session.
+Task.detached {
+    while true {
+        try? await Task.sleep(for: .seconds(30))
+        if await agent.runner.isIdle(for: .seconds(120)) { exit(0) }
+    }
+}
 withExtendedLifetime(agent) { dispatchMain() }
