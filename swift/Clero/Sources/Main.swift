@@ -3595,6 +3595,7 @@ final class AppStore: ObservableObject {
             let code = (error as NSError).code
             if target.url.pathExtension == "app",
                code == NSFileWriteNoPermissionError || code == NSFileReadNoPermissionError || code == Int(EPERM) {
+                PermissionStatus.appManagementConfirmed = false
                 return .failed("没有“App 管理”权限，macOS 不允许移除此应用。请在“Clero › 权限设置…”中开启后重试。",
                                retryable: target.isCurrent)
             }
@@ -5419,6 +5420,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         SlimScrollers.install()
+        NotificationCenter.default.addObserver(forName: .cleroQuitRequested, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.quitClosingSheets(nil) }
+        }
         NSApp.setActivationPolicy(.regular)
         store.preferences.appearance.apply()
         if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "png"), let dockIcon = NSImage(contentsOf: url) {
@@ -5495,6 +5499,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 do { try await Task.sleep(for: .milliseconds(350)) }
                 catch { return }
             }
+        }
+    }
+
+    /// AppKit refuses to quit while a sheet is attached to a window (the request just fails), so Clero's own
+    /// quit commands close every sheet first. Used by the Quit items, the updater and permission relaunches.
+    @objc func quitClosingSheets(_ sender: Any?) {
+        statusPopover?.close()
+        store.showPreferences = false
+        store.showAbout = false
+        store.showDiskAccessPrompt = false
+        store.permissionsApp = nil
+        store.infoApp = nil
+        store.showRemove = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            // Anything SwiftUI did not take down, such as an alert sheet, goes too.
+            for window in NSApp.windows {
+                if let sheet = window.attachedSheet { window.endSheet(sheet) }
+            }
+            NSApp.terminate(nil)
         }
     }
 
@@ -5599,8 +5622,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             appItem.submenu = appMenu
             mainMenu.insertItem(appItem, at: 0)
         }
-        if !appMenu.items.contains(where: { $0.action == #selector(NSApplication.terminate(_:)) }) {
-            appMenu.addItem(withTitle: "退出 Clero", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
+        // ⌘Q goes through Clero so an open sheet cannot block it.
+        if let quit = appMenu.items.first(where: { $0.action == #selector(NSApplication.terminate(_:)) }) {
+            quit.action = #selector(quitClosingSheets(_:))
+            quit.target = self
+        } else if !appMenu.items.contains(where: { $0.action == #selector(quitClosingSheets(_:)) }) {
+            appMenu.addItem(withTitle: "退出 Clero", action: #selector(quitClosingSheets(_:)), keyEquivalent: "q").target = self
         }
         appMenu.insertItem(withTitle: "关于 Clero", action: #selector(openAbout), keyEquivalent: "", at: 0).target = self
         appMenu.insertItem(withTitle: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: "", at: 1).target = self
@@ -5807,7 +5834,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         add("检查更新…", #selector(checkForUpdates))
         add("设置…", #selector(openSettings))
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 Clero", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
+        menu.addItem(withTitle: "退出 Clero", action: #selector(quitClosingSheets(_:)), keyEquivalent: "q").target = self
         // Attach the menu only for this click so the system places it like any other menu bar menu,
         // then detach it so a left click goes back to the item's own action.
         statusItem.menu = menu
@@ -5855,7 +5882,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             self?.openTrashOffer()
         }, quit: { [weak self] in
             self?.statusPopover?.close()
-            NSApp.terminate(nil)
+            self?.quitClosingSheets(nil)
         })
         let host = NSHostingController(rootView: overview)
         let popover = NSPopover()

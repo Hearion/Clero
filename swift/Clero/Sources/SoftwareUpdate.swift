@@ -202,6 +202,8 @@ final class SoftwareUpdater: ObservableObject {
     /// Hands the swap to a small shell script that waits for Clero to quit, replaces the bundle, then opens it.
     func restartToUpdate() {
         guard case .readyToRestart = phase, let staged else { return }
+        // The swap script is already waiting for Clero to quit; ask again instead of starting a second one.
+        if swapScriptStarted { return NotificationCenter.default.post(name: .cleroQuitRequested, object: nil) }
         let target = Bundle.main.bundlePath
         let script = """
         pid="$1"; new="$2"; target="$3"; work="$4"
@@ -228,8 +230,11 @@ final class SoftwareUpdater: ObservableObject {
             phase = .failed("无法启动更新程序：\(error.localizedDescription)")
             return
         }
-        NSApp.terminate(nil)
+        swapScriptStarted = true
+        NotificationCenter.default.post(name: .cleroQuitRequested, object: nil)
     }
+
+    private var swapScriptStarted = false
 
     /// Replacing the bundle needs write access to the folder it lives in, and a real location on disk.
     private static func installLocationProblem() -> String? {
@@ -500,4 +505,9 @@ private extension SoftwareUpdater.Phase {
         default: return nil
         }
     }
+}
+
+extension Notification.Name {
+    /// Asks Clero to close its sheets and quit; a plain terminate fails while a sheet is open.
+    static let cleroQuitRequested = Notification.Name("local.clero.quitRequested")
 }

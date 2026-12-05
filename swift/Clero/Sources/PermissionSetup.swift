@@ -9,8 +9,19 @@ struct PermissionStatus: Equatable {
     var fullDisk = false
     /// The trash assistant's own Full Disk Access. Nil when it cannot be read (TCC needs Full Disk Access too).
     var assistantFullDisk: Bool?
-    /// App Management, which lets Clero move other developers' apps to the Trash. Nil when unreadable.
+    /// App Management, which lets Clero move other developers' apps to the Trash. Nil when unreadable: macOS
+    /// keeps it in the per-user privacy database, which even Full Disk Access cannot open on current releases.
     var appManagement: Bool?
+    /// The user said they turned App Management on. Cleared when a removal is refused for lack of it.
+    var appManagementConfirmed = PermissionStatus.appManagementConfirmed
+
+    static var appManagementConfirmed: Bool {
+        get { UserDefaults.standard.bool(forKey: "permissions.appManagementConfirmed") }
+        set { UserDefaults.standard.set(newValue, forKey: "permissions.appManagementConfirmed") }
+    }
+
+    /// Granted as far as Clero can tell: read from the database, or confirmed by the user when unreadable.
+    var appManagementReady: Bool { appManagement ?? appManagementConfirmed }
     /// The trash assistant login item. Nil in builds without the assistant.
     var assistant: SMAppService.Status?
 
@@ -19,7 +30,8 @@ struct PermissionStatus: Equatable {
         status.fullDisk = FullDiskAccess.isGranted
         if status.fullDisk {
             status.appManagement = grant("SystemPolicyAppBundles",
-                                         for: Bundle.main.bundleIdentifier ?? "local.clero", at: Bundle.main.bundleURL)
+                                         for: Bundle.main.bundleIdentifier ?? "local.clero", at: Bundle.main.bundleURL,
+                                         needsEveryStore: true)
             if let assistant = BackgroundAssistantService.bundleURL {
                 status.assistantFullDisk = grant("SystemPolicyAllFiles", for: "local.clero.trashassistant", at: assistant)
             }
@@ -28,15 +40,17 @@ struct PermissionStatus: Equatable {
         return status
     }
 
-    private static func grant(_ service: String, for bundleID: String, at bundle: URL) -> Bool? {
+    /// A missing row only means "not granted" when every store that could hold it was read.
+    private static func grant(_ service: String, for bundleID: String, at bundle: URL, needsEveryStore: Bool = false) -> Bool? {
         let snapshot = ApplicationPermissions.read(AppPermissionSubject(bundleID: bundleID, bundles: [bundle]))
-        guard snapshot.readStores > 0 else { return nil }
-        return snapshot.rows.contains { $0.category.id == service }
+        if snapshot.rows.contains(where: { $0.category.id == service }) { return true }
+        let complete = needsEveryStore ? snapshot.readStores == snapshot.storeCount : snapshot.readStores > 0
+        return complete ? false : nil
     }
 
     /// The items that still need the user. Optional features they have not turned on are not counted.
     var missingRequired: Int {
-        [!fullDisk, assistantFullDisk == false && assistant == .enabled, appManagement == false].filter { $0 }.count
+        [!fullDisk, assistantFullDisk == false && assistant == .enabled, !appManagementReady].filter { $0 }.count
     }
 }
 
@@ -158,7 +172,7 @@ struct PermissionSetupSheet: View {
     }
 
     private var appManagementTargets: [PermissionDragTarget] {
-        status.appManagement == true ? [] : [.init(url: Bundle.main.bundleURL, name: "Clero")]
+        status.appManagementReady ? [] : [.init(url: Bundle.main.bundleURL, name: "Clero")]
     }
 
     /// macOS lists a program here only after it has been added once, and the assistant lives inside Clero,
@@ -177,11 +191,15 @@ struct PermissionSetupSheet: View {
         PermissionRow(symbol: "app.badge.checkmark", tint: Color(red: 0.36, green: 0.42, blue: 0.95),
                       title: "App 管理", tag: "必需",
                       detail: "macOS 只允许获得此权限的应用删除或修改其他开发者的应用。",
-                      state: state(status.appManagement)) {
+                      state: status.appManagementReady ? .granted : status.appManagement == nil ? .unknown : .missing) {
             if status.appManagement == nil {
-                Text("Clero 获得完全磁盘访问权限后可检测此项。").font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
+                Text(status.appManagementConfirmed
+                     ? "你已确认开启。macOS 不提供这一项的状态，若移除应用时被拦截，Clero 会再提醒你。"
+                     : "macOS 不让其他程序读取这一项的状态。在系统设置里打开 Clero 的开关后，点“我已开启”。")
+                    .font(.system(size: 11)).foregroundStyle(Theme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            if status.appManagement != true {
+            if !status.appManagementReady {
                 addHint
             }
         } actions: {
@@ -191,6 +209,13 @@ struct PermissionSetupSheet: View {
                 PermissionDragPanel.shared.show(pane: "AppBundles", title: "App 管理", targets: appManagementTargets)
             }
             .buttonStyle(ChipButtonStyle())
+            if status.appManagement == nil {
+                Button("我已开启") {
+                    PermissionStatus.appManagementConfirmed = true
+                    refresh()
+                }
+                .buttonStyle(ChipButtonStyle())
+            }
         }
     }
 
@@ -294,7 +319,7 @@ struct PermissionRow<Detail: View, Actions: View>: View {
         case .optional:
             Text("未开启").font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
         case .unknown:
-            Text("待检测").font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
+            Text("需确认").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accentText)
         }
     }
 }

@@ -38,6 +38,6 @@ enum FullDiskAccess {
         task.executableURL = URL(fileURLWithPath: "/bin/sh")
         task.arguments = ["-c", "sleep 0.8; /usr/bin/open \"$0\"", path]
         try? task.run()
-        NSApp.terminate(nil)
+        NotificationCenter.default.post(name: .cleroQuitRequested, object: nil)
     }
 }
