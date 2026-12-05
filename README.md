@@ -94,8 +94,8 @@ git push origin v0.2.0
 
 1. 把标签里的版本号写进两个 Info.plist，构建号用提交数
 2. 运行 `swift/build.sh` 构建通用包
-3. 生成 `Clero-<版本>.zip` 和对应的 `.sha256`
-4. 创建 GitHub Release，附上这两个文件，并自动生成发布说明
+3. 生成安装用的 `Clero-<版本>.dmg`（打开后把 Clero 拖进“应用程序”）、应用内更新用的 `Clero-<版本>.zip`，以及各自的 `.sha256`
+4. 创建 GitHub Release，附上这些文件，并自动生成发布说明。同一个标签再次运行时，会覆盖已有 Release 里的文件
 
 在 Actions 页面手动运行（workflow_dispatch）只打包，产物作为 workflow artifact 下载，不创建 Release。
 

@@ -100,9 +100,24 @@ jobs:
           mkdir -p dist
           ZIP="dist/Clero-$VERSION.zip"
           ditto -c -k --sequesterRsrc --keepParent build/Clero.app "$ZIP"
-          (cd dist && shasum -a 256 "Clero-$VERSION.zip" > "Clero-$VERSION.zip.sha256")
-          cat "dist/Clero-$VERSION.zip.sha256"
+          # The disk image is what people download by hand: drag Clero onto the Applications shortcut.
+          # The zip stays alongside it because the in-app updater installs from the zip.
+          DMG="dist/Clero-$VERSION.dmg"
+          STAGE="$RUNNER_TEMP/dmg"
+          mkdir -p "$STAGE"
+          ditto build/Clero.app "$STAGE/Clero.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "Clero $VERSION" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"
+          if [[ -n "${CLERO_SIGN_IDENTITY:-}" ]]; then
+            codesign --force --sign "$CLERO_SIGN_IDENTITY" "$DMG"
+          fi
+          hdiutil verify "$DMG"
+          (cd dist && for file in "Clero-$VERSION.zip" "Clero-$VERSION.dmg"; do
+            shasum -a 256 "$file" > "$file.sha256"
+          done)
+          cat dist/*.sha256
           echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "dmg=$DMG" >> "$GITHUB_OUTPUT"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
@@ -115,6 +130,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "Clero ${{ steps.version.outputs.version }}" \
-            --generate-notes --verify-tag
+          # Re-running the workflow for an existing tag refreshes its files instead of failing.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "Clero ${{ steps.version.outputs.version }}" \
+              --generate-notes --verify-tag
+          fi
