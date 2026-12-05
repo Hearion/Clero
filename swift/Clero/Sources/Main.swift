@@ -401,11 +401,12 @@ enum Tab: String, CaseIterable, Identifiable {
     case startup = "启动程序"
     case extensions = "扩展"
     case openWith = "打开方式"
+    case maintenance = "维护"
     case history = "移除历史"
     var id: String { rawValue }
     static let groups: [(title: String, tabs: [Tab])] = [
         ("清理", [.applications, .remains]),
-        ("系统管理", [.startup, .extensions, .openWith]),
+        ("系统管理", [.startup, .extensions, .openWith, .maintenance]),
         ("记录", [.history]),
     ]
     var symbol: String {
@@ -415,6 +416,7 @@ enum Tab: String, CaseIterable, Identifiable {
         case .startup: return "power"
         case .extensions: return "puzzlepiece.extension"
         case .openWith: return "doc.badge.gearshape"
+        case .maintenance: return "wrench.and.screwdriver"
         case .history: return "clock.arrow.circlepath"
         }
     }
@@ -426,6 +428,7 @@ enum Tab: String, CaseIterable, Identifiable {
         case .startup: return Color(red: 0.19, green: 0.73, blue: 0.42)
         case .extensions: return Color(red: 0.58, green: 0.36, blue: 0.95)
         case .openWith: return Color(red: 0.07, green: 0.68, blue: 0.78)
+        case .maintenance: return Color(red: 0.26, green: 0.47, blue: 0.74)
         case .history: return Color(red: 0.36, green: 0.40, blue: 0.93)
         }
     }
@@ -436,6 +439,7 @@ enum Tab: String, CaseIterable, Identifiable {
         case .startup: return "管理登录与启动项目"
         case .extensions: return "系统与浏览器扩展"
         case .openWith: return "选择默认打开方式"
+        case .maintenance: return "运行 macOS 维护任务"
         case .history: return "查看移除及恢复记录"
         }
     }
@@ -1702,6 +1706,7 @@ private let relativeDateFormatter: RelativeDateTimeFormatter = {
 @MainActor
 final class AppStore: ObservableObject {
     let navigation = WorkspaceNavigation()
+    let maintenance = MaintenanceSession()
     var tab: Tab {
         get { navigation.tab }
         set { if navigation.tab != newValue { navigation.tab = newValue } }
@@ -2118,11 +2123,26 @@ final class AppStore: ObservableObject {
             return extensions.isEmpty ? "系统与浏览器扩展" : "\(extensions.count) 个扩展与插件"
         case .openWith:
             return defaults.isEmpty ? "文件类型的默认打开方式" : "\(defaults.count) 种文件类型"
+        case .maintenance:
+            return tab.subtitle
         case .history:
             let restorable = historyStatuses.values.filter { $0 == .ready }.count
             if removals.isEmpty { return "移除过的项目会记录在这里" }
             return restorable > 0 ? "\(removals.count) 条记录，\(restorable) 项可以恢复" : "\(removals.count) 条记录"
         }
+    }
+
+    var menuBarApplicationUsage: (count: Int, bytes: Int64)? {
+        guard rescanCount > 0 else { return nil }
+        let rows = applicationRows.filter { preferences.showSystemApps || !$0.isSystem }
+        var installations = Set<FileIdentity>()
+        var bytes: Int64 = 0
+        for app in rows {
+            for installation in app.installations where installations.insert(installation.identity).inserted {
+                bytes += installation.size
+            }
+        }
+        return (rows.count, bytes)
     }
 
     private var applicationRows: [AppRecord] {
@@ -4107,6 +4127,7 @@ struct WorkspacePages: View {
         case .startup: StartupPane()
         case .extensions: ExtensionsPane()
         case .openWith: OpenWithPane()
+        case .maintenance: MaintenancePane(session: store.maintenance)
         case .history: HistoryPane()
         }
     }
@@ -4181,12 +4202,14 @@ struct WorkspaceHeader: View {
                     .animation(.easeOut(duration: 0.2), value: store.headerSummary(for: navigation.tab))
             }
             Spacer(minLength: 12)
-            SearchField(text: $store.search, prompt: searchPrompt)
-                .frame(width: 214)
-            WorkspaceIconButton(title: "重新扫描", symbol: "arrow.clockwise") {
-                switch navigation.tab {
-                case .startup: store.refreshStartup()
-                default: store.scan(resetApplicationFocus: true)
+            if navigation.tab != .maintenance {
+                SearchField(text: $store.search, prompt: searchPrompt)
+                    .frame(width: 214)
+                WorkspaceIconButton(title: "重新扫描", symbol: "arrow.clockwise") {
+                    switch navigation.tab {
+                    case .startup: store.refreshStartup()
+                    default: store.scan(resetApplicationFocus: true)
+                    }
                 }
             }
         }
@@ -5358,11 +5381,12 @@ struct AppInfoView: View {
 // MARK: - AppKit host
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, NSPopoverDelegate {
     var window: NSWindow!
     let store = AppStore()
     var incomingAppDrag: (sequence: Int, files: [URL])?
     private var statusItem: NSStatusItem?
+    private var statusPopover: NSPopover?
     private var helperPreference: AnyCancellable?
     private var trashNoticePreference: AnyCancellable?
     private var trashNotice: TrashNoticePanel?
@@ -5453,6 +5477,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if store.maintenance.isRunning {
+            store.tab = .maintenance
+            displayWindow()
+            return .terminateCancel
+        }
         guard store.removalProgress != nil else { return .terminateNow }
         store.stopRemoval()
         if removalTermination == nil {
@@ -5483,7 +5512,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func windowDidMiniaturize(_ notification: Notification) { updateTrashNotice() }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        !store.preferences.showMenuBar
+        !store.preferences.showMenuBar && !store.maintenance.isRunning
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -5492,7 +5521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard store.removalProgress != nil else { return true }
+        guard store.removalProgress != nil else { return !store.maintenance.isRunning || store.preferences.showMenuBar }
         store.stopRemoval()
         return false
     }
@@ -5696,6 +5725,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func configureMenuBar(_ enabled: Bool) {
         if !enabled {
+            statusPopover?.close()
+            statusPopover = nil
             if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
             statusItem = nil
             return
@@ -5706,29 +5737,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         mark.size = NSSize(width: 16, height: 16)
         item.button?.image = mark
         item.button?.toolTip = "Clero"
-        let menu = NSMenu()
-        for tab in [Tab.applications, .startup] {
-            let option = NSMenuItem(title: tab.rawValue, action: #selector(openStatusTab(_:)), keyEquivalent: "")
-            option.target = self
-            option.representedObject = tab.rawValue
-            menu.addItem(option)
-        }
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "检查废纸篓中的应用", action: #selector(openTrashOffer), keyEquivalent: "").target = self
-        menu.addItem(.separator())
-        let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: "")
-        settings.target = self
-        menu.addItem(settings)
-        let quit = NSMenuItem(title: "退出 Clero", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
-        quit.target = NSApp
-        menu.addItem(quit)
-        item.menu = menu
+        item.button?.setAccessibilityLabel("Clero Mac 概览")
+        item.button?.target = self
+        item.button?.action = #selector(toggleStatusPopover)
         statusItem = item
     }
 
-    @objc private func openStatusTab(_ item: NSMenuItem) {
-        if let name = item.representedObject as? String, let tab = Tab(rawValue: name) { store.tab = tab }
-        displayWindow()
+    @objc private func toggleStatusPopover() {
+        guard let button = statusItem?.button else { return }
+        if statusPopover?.isShown == true {
+            statusPopover?.close()
+            return
+        }
+        let overview = MenuBarOverview(store: store, maintenance: store.maintenance, openTab: { [weak self] tab in
+            guard let self else { return }
+            self.statusPopover?.close()
+            self.store.tab = tab
+            self.displayWindow()
+        }, openWindow: { [weak self] in
+            self?.statusPopover?.close()
+            self?.displayWindow()
+        }, openSettings: { [weak self] in
+            self?.statusPopover?.close()
+            self?.openSettings()
+        }, reviewTrash: { [weak self] in
+            self?.statusPopover?.close()
+            self?.openTrashOffer()
+        }, quit: { [weak self] in
+            self?.statusPopover?.close()
+            NSApp.terminate(nil)
+        })
+        let host = NSHostingController(rootView: overview)
+        let popover = NSPopover()
+        let appearance = NSApp.effectiveAppearance
+        host.view.appearance = appearance
+        popover.appearance = appearance
+        popover.delegate = self
+        popover.behavior = .transient
+        popover.contentViewController = host
+        popover.contentSize = host.view.fittingSize
+        statusPopover = popover
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        host.view.window?.makeKey()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if let popover = notification.object as? NSPopover, popover === statusPopover { statusPopover = nil }
     }
 }
 

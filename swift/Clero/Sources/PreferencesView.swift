@@ -298,7 +298,7 @@ struct PreferencesView: View {
         page("提醒与助手", "应用被拖进废纸篓时，提醒你检查它留下的文件。") {
             SettingsGroup(title: "提醒") {
                 SettingsToggleRow(symbol: "menubar.rectangle", title: "在菜单栏显示 Clero",
-                                  detail: "菜单栏可打开应用程序和启动项。关闭主窗口后，菜单栏仍可使用。",
+                                  detail: "查看应用程序占用、CPU、内存和磁盘。关闭主窗口后仍可使用。",
                                   isOn: $store.preferences.showMenuBar)
                 SettingsDivider()
                 SettingsToggleRow(symbol: "trash.circle", title: "应用移到废纸篓时提醒检查关联文件",

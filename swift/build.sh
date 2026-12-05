@@ -13,6 +13,10 @@ BUILD_DIR=$(mktemp -d "$OUTPUT_DIR/.swift-build.XXXXXX")
 STAGED_APP="$BUILD_DIR/Clero.app"
 TRASH_ASSISTANT="$STAGED_APP/Contents/Library/LoginItems/CleroTrashAssistant.app"
 PREVIOUS_APP="$BUILD_DIR/previous.app"
+AGENT_NAME=local.clero.maintenance
+AGENT_EXECUTABLE="$STAGED_APP/Contents/Library/LaunchServices/$AGENT_NAME"
+AGENT_SEAL="$BUILD_DIR/MaintenanceAgentBuildSeal.swift"
+SIGN_IDENTITY="${CLERO_SIGN_IDENTITY:--}"
 
 cleanup() {
     if [[ -e "$PREVIOUS_APP" && ! -e "$APP" ]]; then
@@ -25,7 +29,30 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources" "$TRASH_ASSISTANT/Contents/MacOS"
+mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources" \
+    "$STAGED_APP/Contents/Library/LaunchServices" "$TRASH_ASSISTANT/Contents/MacOS"
+agent_slices=()
+for architecture in x86_64 arm64; do
+    executable="$BUILD_DIR/CleroMaintenanceAgent-$architecture"
+    xcrun --sdk macosx swiftc -target "${architecture}-apple-macosx${DEPLOYMENT_TARGET}" -sdk "$SDK" -O \
+        "$SOURCE_DIR/MaintenanceAgent/main.swift" "$SOURCE_DIR/Sources/MaintenanceAgentProtocol.swift" \
+        "$SOURCE_DIR/Sources/ProcessCommand.swift" -o "$executable"
+    agent_slices+=("$executable")
+done
+xcrun lipo -create "${agent_slices[@]}" -output "$AGENT_EXECUTABLE"
+codesign --force --sign "$SIGN_IDENTITY" --options runtime --identifier "$AGENT_NAME" "$AGENT_EXECUTABLE"
+codesign --verify --strict --all-architectures "$AGENT_EXECUTABLE"
+agent_hash=$(shasum -a 256 "$AGENT_EXECUTABLE" | awk '{print $1}')
+agent_intel=$(codesign -d --arch x86_64 --verbose=4 "$AGENT_EXECUTABLE" 2>&1 | awk -F= '/^CDHash=/{print $2}')
+agent_arm=$(codesign -d --arch arm64 --verbose=4 "$AGENT_EXECUTABLE" 2>&1 | awk -F= '/^CDHash=/{print $2}')
+[[ ${#agent_hash} -eq 64 && ${#agent_intel} -eq 40 && ${#agent_arm} -eq 40 ]]
+cat > "$AGENT_SEAL" <<EOF
+enum MaintenanceAgentBuildSeal {
+    static let sha256 = "$agent_hash"
+    static let cdhashes = ["$agent_intel", "$agent_arm"]
+}
+EOF
+
 slices=()
 for architecture in x86_64 arm64; do
     target="${architecture}-apple-macosx${DEPLOYMENT_TARGET}"
@@ -33,8 +60,8 @@ for architecture in x86_64 arm64; do
     executable="$BUILD_DIR/Clero-$architecture"
     xcrun --sdk macosx clang -target "$target" -isysroot "$SDK" \
         -Wno-deprecated-declarations -c "$NATIVE_DIR/StartupLoginBridge.c" -o "$bridge"
-    xcrun --sdk macosx swiftc -target "$target" -sdk "$SDK" -parse-as-library -O \
-        -framework CoreServices -I "$NATIVE_DIR" "$SOURCE_DIR"/Sources/*.swift "$bridge" \
+    xcrun --sdk macosx swiftc -target "$target" -sdk "$SDK" -parse-as-library -O -D CLERO_PACKAGED_AGENT \
+        -framework CoreServices -I "$NATIVE_DIR" "$SOURCE_DIR"/Sources/*.swift "$bridge" "$AGENT_SEAL" \
         -o "$executable"
     slices+=("$executable")
 done
@@ -57,10 +84,9 @@ iconutil -c icns "$ICONSET" -o "$STAGED_APP/Contents/Resources/AppIcon.icns"
 # Privacy grants such as Full Disk Access are tied to the designated requirement. An ad-hoc signature's
 # default requirement is the build's hash, so every rebuild silently lost the grant. Local builds therefore
 # pin the requirement to the bundle identifier; set CLERO_SIGN_IDENTITY to sign with a real certificate.
-SIGN_IDENTITY="${CLERO_SIGN_IDENTITY:--}"
 sign_bundle() {
     if [[ "$SIGN_IDENTITY" == "-" ]]; then
-        codesign --force --sign - -r="designated => identifier \"$2\"" "$1"
+        codesign --force --options runtime --sign - -r="designated => identifier \"$2\"" "$1"
     else
         codesign --force --options runtime --sign "$SIGN_IDENTITY" "$1"
     fi
