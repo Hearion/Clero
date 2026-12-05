@@ -233,6 +233,9 @@ private struct RemovalPreviewItem {
     var finderAlias: FinderAlias? = nil
     var removesAliasApplication = false
     var legacySafari: LegacySafariRemoval? = nil
+    var reviewHeading: RemovalReviewGroup.Heading? = nil
+    var reviewKind: String? = nil
+    var reviewName: String? = nil
 
     var applicationBundle: AppInstallation? {
         guard let scannedTarget else { return nil }
@@ -407,11 +410,11 @@ enum Tab: String, CaseIterable, Identifiable {
     ]
     var symbol: String {
         switch self {
-        case .applications: return "square.grid.2x2.fill"
-        case .remains: return "doc.on.doc.fill"
+        case .applications: return "square.grid.2x2"
+        case .remains: return "tray.full"
         case .startup: return "power"
-        case .extensions: return "puzzlepiece.extension.fill"
-        case .openWith: return "macwindow.on.rectangle"
+        case .extensions: return "puzzlepiece.extension"
+        case .openWith: return "doc.badge.gearshape"
         case .history: return "clock.arrow.circlepath"
         }
     }
@@ -425,6 +428,11 @@ enum Tab: String, CaseIterable, Identifiable {
         case .history: return "查看移除及恢复记录"
         }
     }
+}
+
+@MainActor
+final class WorkspaceNavigation: ObservableObject {
+    @Published var tab: Tab = .applications
 }
 
 enum SortMode: String, CaseIterable, Identifiable {
@@ -1677,13 +1685,25 @@ func lastOpenedDescription(_ date: Date?, asOf now: Date = Date()) -> String {
 
 @MainActor
 final class AppStore: ObservableObject {
-    @Published var tab: Tab = .applications
-    @Published var applications: [AppRecord] = []
-    @Published var remains: [DepRecord] = []
-    @Published var startup: [StartupRecord] = []
-    @Published private(set) var startupNotes: [String] = []
+    let navigation = WorkspaceNavigation()
+    var tab: Tab {
+        get { navigation.tab }
+        set { if navigation.tab != newValue { navigation.tab = newValue } }
+    }
+    @Published var applications: [AppRecord] = [] {
+        didSet { filteredApplicationRows = nil }
+    }
+    @Published var remains: [DepRecord] = [] {
+        didSet { updateVisibleRemains() }
+    }
+    private var filteredApplicationRows: [AppRecord]?
+    private(set) var visibleRemains: [DepRecord] = []
+    private var localStartup = StartupInventory()
+    @Published private(set) var startup: [StartupRecord] = []
+    var startupNotes: [String] { localStartup.notes }
     @Published private(set) var startupWorking = false
     @Published private var startupBackgroundTask: Task<Void, Never>?
+    @Published private(set) var startupBackgroundFeedback: StartupBackgroundFeedback?
     var startupCheckingBackground: Bool { startupBackgroundTask != nil }
     @Published var startupRequest: StartupRequest?
     @Published var startupError: String?
@@ -1696,7 +1716,11 @@ final class AppStore: ObservableObject {
     @Published private(set) var defaults: [DefaultRecord] = []
     @Published private(set) var defaultApplicationChanging = false
     @Published var defaultApplicationError: String?
-    @Published private(set) var removals: [RemovalEntry] = []
+    @Published private(set) var removals: [RemovalEntry] = [] {
+        didSet { historyRevision &+= 1 }
+    }
+    private var historyRevision = 0
+    private var historyReadTask: Task<Void, Never>?
     @Published private(set) var historyError: String?
     @Published var selectedHistory = Set<UUID>()
     @Published var focusedAppID: String?
@@ -1705,7 +1729,15 @@ final class AppStore: ObservableObject {
             if appsFilter == .selected, oldValue != selectedAppBundles { verificationScopeChanged() }
         }
     }
-    @Published var selectedDeps = Set<String>()
+    @Published private(set) var selectedDeps = Set<String>() {
+        didSet {
+            guard !selectedRemainsSources.isEmpty else { return }
+            let active = Set(selectedDeps.compactMap { remainsSourceByFile[$0] })
+            if !selectedRemainsSources.isSubset(of: active) { selectedRemainsSources.formIntersection(active) }
+        }
+    }
+    @Published private var selectedRemainsSources = Set<String>()
+    private var remainsSourceByFile: [String: String] = [:]
     @Published private(set) var selectedAssociated = Set<String>() {
         didSet {
             if appsFilter == .selected, oldValue != selectedAssociated { verificationScopeChanged() }
@@ -1753,7 +1785,7 @@ final class AppStore: ObservableObject {
     @Published var permissionsApp: AppRecord?
     @Published var showRemove = false
     @Published var infoApp: AppRecord?
-    @Published var draggingApps = false
+    let reviewPresentation = AppReviewPresentation()
     @Published private(set) var openingReview = false
     @Published private(set) var trashWatchingUnavailable = false
     @Published private(set) var trashOffers: [TrashReviewOffer] = []
@@ -1780,6 +1812,7 @@ final class AppStore: ObservableObject {
             if oldValue.watchesTrash != preferences.watchesTrash { syncTrashWatcher() }
             let applicationExclusionsChanged = oldValue.exclusions(in: .applications) != preferences.exclusions(in: .applications)
             if applicationExclusionsChanged {
+                filteredApplicationRows = nil
                 let previousRows = applicationRows(from: applications, using: oldValue)
                 let nextRows = applicationRows
                 reconcileApplicationSelection(from: previousRows, to: nextRows)
@@ -1790,6 +1823,7 @@ final class AppStore: ObservableObject {
                 }
             }
             if applicationExclusionsChanged || oldValue.remainsExclusions != preferences.remainsExclusions {
+                updateVisibleRemains()
                 selectedDeps.formIntersection(visibleRemains.filter(canRemoveRemains).map(\.id))
             }
             if applicationExclusionsChanged || oldValue.unusedAge != preferences.unusedAge {
@@ -1850,14 +1884,25 @@ final class AppStore: ObservableObject {
     }
 
     func reloadVisibleHistory() {
-        guard tab == .history, canOpenAppReview, !startupWorking,
-              unwrittenRemovals.isEmpty, unwrittenRestorations.isEmpty else { return }
-        do {
-            replaceHistory(try history.load())
-            historyError = nil
-        } catch {
-            historyError = error.localizedDescription
+        guard tab == .history, canReadHistory else { return }
+        historyReadTask?.cancel()
+        let history = self.history
+        let revision = historyRevision
+        historyReadTask = Task { [weak self] in
+            let result = await Task.detached(priority: .utility) { Result { try history.load() } }.value
+            guard let self, !Task.isCancelled, self.historyRevision == revision, self.canReadHistory else { return }
+            switch result {
+            case .success(let entries):
+                self.replaceHistory(entries)
+                if self.historyError != nil { self.historyError = nil }
+            case .failure(let error):
+                self.historyError = error.localizedDescription
+            }
         }
+    }
+
+    private var canReadHistory: Bool {
+        canOpenAppReview && !startupWorking && unwrittenRemovals.isEmpty && unwrittenRestorations.isEmpty
     }
 
     /// Moves a history file that cannot be read aside, so removals and restores work again.
@@ -1914,6 +1959,56 @@ final class AppStore: ObservableObject {
         }.count
     }
 
+    var removalReviewGroups: [RemovalReviewGroup] {
+        if restoring {
+            let byID = Dictionary(removals.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let destination = RemovalReviewGroup.Heading(id: "restore", title: "恢复到原位置", symbol: "arrow.uturn.backward")
+            return RemovalReviewGroup.group(restoreIDs.compactMap { id in
+                guard let entry = byID[id], let url = entry.original?.url ?? entry.dockRemoval?.item.url else { return nil }
+                let dock = entry.dockRemoval?.item
+                let row = RemovalReviewRow(id: id.uuidString, url: url, name: dock?.name ?? url.lastPathComponent,
+                                           kind: dock == nil ? nil : "Dock 图标", size: dock == nil ? entry.size : nil,
+                                           isDock: dock != nil)
+                return (dock == nil ? destination : .dock, row)
+            })
+        }
+
+        if let review = appRemovalReview, !isRemovalRetry {
+            return review.visibleGroups.compactMap { group in
+                let rows = group.items.map { item -> RemovalReviewRow in
+                    switch item.target {
+                    case .file(let target):
+                        return RemovalReviewRow(id: item.id, url: target.url, name: item.name, kind: item.kind,
+                                                size: item.size, count: item.itemCount,
+                                                directory: target.identity.isDirectory && item.itemCount > 1 ? target : nil,
+                                                selectionID: item.id)
+                    case .dock(let tile):
+                        return RemovalReviewRow(id: item.id, url: tile.url, name: tile.name, kind: "Dock 图标",
+                                                isDock: true, selectionID: item.id)
+                    }
+                }
+                guard !rows.isEmpty else { return nil }
+                return RemovalReviewGroup(heading: .application(group.app.path, name: group.app.name), rows: rows)
+            }
+        }
+
+        let files = removalPreview.map { url in
+            let item = previewItems[url]
+            let heading = item?.reviewHeading ?? item?.applications.first.map {
+                RemovalReviewGroup.Heading.application($0.url, name: $0.url.deletingPathExtension().lastPathComponent)
+            } ?? .files
+            let row = RemovalReviewRow(id: url.absoluteString, url: url, name: item?.reviewName ?? url.lastPathComponent,
+                                       kind: item?.reviewKind, size: item?.size, count: item?.itemCount ?? 1,
+                                       directory: directoryInRemovalPreview(at: url))
+            return (heading, row)
+        }
+        let docks = dockPreview.map { tile in
+            (RemovalReviewGroup.Heading.dock,
+             RemovalReviewRow(id: tile.id, url: tile.url, name: tile.name, kind: "Dock 图标", isDock: true))
+        }
+        return RemovalReviewGroup.group(files + docks)
+    }
+
     var isRemovalRetry: Bool { removalBatch != nil }
 
     var canRetryRemoval: Bool {
@@ -1940,7 +2035,10 @@ final class AppStore: ObservableObject {
     }
 
     private var applicationRows: [AppRecord] {
-        applicationRows(from: applications, using: preferences)
+        if let filteredApplicationRows { return filteredApplicationRows }
+        let rows = applicationRows(from: applications, using: preferences)
+        filteredApplicationRows = rows
+        return rows
     }
 
     private func applicationRows(from inventory: [AppRecord], using preferences: OrganizerPreferences) -> [AppRecord] {
@@ -1954,11 +2052,13 @@ final class AppStore: ObservableObject {
 
     var queuedAppCount: Int { applicationRows.lazy.filter(appHasRemovalSelection).count }
 
-    var visibleRemains: [DepRecord] {
+    private func updateVisibleRemains() {
         let excludedSources = Set(preferences.remainsExclusions.map(\.id))
-        return remains.filter {
+        visibleRemains = remains.filter {
             !excludedSources.contains(RemainsGroup.sourceID($0)) && !preferences.excludes($0.path, in: .applications)
         }
+        remainsSourceByFile = Dictionary(visibleRemains.map { ($0.id, RemainsGroup.sourceID($0)) },
+                                         uniquingKeysWith: { first, _ in first })
     }
 
     var hasNewestRemains: Bool {
@@ -1998,6 +2098,21 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func remainsSourceCheck(_ group: RemainsGroup, removable: [DepRecord]) -> AppRemovalCheck {
+        guard selectedRemainsSources.contains(group.id) else { return .none }
+        let count = removable.filter { selectedDeps.contains($0.id) }.count
+        return count == 0 ? .none : count == removable.count ? .all : .some
+    }
+
+    func toggleRemainsSource(_ group: RemainsGroup) {
+        let removable = group.files.filter(canRemoveRemains)
+        guard !removable.isEmpty else { return }
+        let checked = remainsSourceCheck(group, removable: removable) != .all
+        if checked { selectedRemainsSources.insert(group.id) }
+        else { selectedRemainsSources.remove(group.id) }
+        setRemainsChecked(checked, files: removable)
+    }
+
     var inactiveApps: [AppRecord] {
         applicationRows.filter(isUnusedApplication)
     }
@@ -2021,15 +2136,6 @@ final class AppStore: ObservableObject {
 
     private func appHasRemovalSelection(_ app: AppRecord) -> Bool {
         selectedAppBundles.contains(app.id) || app.dependencies.contains { selectedAssociated.contains($0.id) }
-    }
-
-    func removalCheck(for app: AppRecord) -> AppRemovalCheck {
-        guard canRemove(app), appHasRemovalSelection(app) else { return .none }
-        if selectedAppBundles.contains(app.id),
-           removableDependencies(app).allSatisfy({ selectedAssociated.contains($0.id) }) {
-            return .all
-        }
-        return .some
     }
 
     func isBundleChecked(_ app: AppRecord) -> Bool { selectedAppBundles.contains(app.id) }
@@ -2239,6 +2345,7 @@ final class AppStore: ObservableObject {
         let searchSystemFolders = preferences.searchesSystemFolders
         let dock = self.dock
         let previousFocus = resetApplicationFocus ? nil : selectedApp
+        WorkspaceIcons.invalidate()
         scanning = true; scanText = "正在扫描应用程序…"
         DispatchQueue.global(qos: .userInitiated).async {
             var access = ScanAccessReport()
@@ -2270,7 +2377,8 @@ final class AppStore: ObservableObject {
                                                        uniquingKeysWith: { first, _ in first })
                 let previousSources = self.rescanCount > 0 ? Set(self.remains.map(RemainsGroup.sourceID)) : nil
                 self.reconcileRemovalSelection(apps: apps, remains: remains)
-                self.applications = apps; self.remains = remains; self.startup = startup.items
+                self.applications = apps; self.remains = remains
+                self.publishStartupInventory(startup)
                 self.updateExtensions(extensions)
                 self.newestRemains = previousSources.map { previous in
                     Set(self.visibleRemains.map(RemainsGroup.sourceID)).subtracting(previous)
@@ -2278,7 +2386,6 @@ final class AppStore: ObservableObject {
                 if !self.newestRemains.isEmpty { self.remainsOrder = .newest }
                 else if self.remainsOrder == .newest { self.remainsOrder = .standard(.nameAsc) }
                 self.selectedDeps.formIntersection(self.visibleRemains.filter(self.canRemoveRemains).map(\.id))
-                self.startupNotes = startup.notes
                 self.defaults = defaults
                 self.scanAccess = scanAccess
                 if resetApplicationFocus { self.focusedAppID = nil }
@@ -2376,30 +2483,45 @@ final class AppStore: ObservableObject {
     }
 
     private func finishStartupRefresh(_ result: StartupInventory) {
-        startup = result.items
-        startupNotes = result.notes
+        publishStartupInventory(result)
         startupWorking = false
         scanAfterSettings()
     }
 
-    /// Asks macOS for its own list of background items. `sfltool` shows an administrator prompt,
-    /// so this only runs when the user asks for it.
+    private func publishStartupInventory(_ result: StartupInventory) {
+        localStartup = result
+        startup = result.items
+        startupBackgroundFeedback = nil
+    }
+
     func readStartupBackground() {
         guard tab == .startup, !scanning, !startupWorking, startupBackgroundTask == nil else { return }
-        let local = StartupInventory(items: startup, notes: startupNotes)
+        let local = localStartup
+        startupBackgroundFeedback = nil
         startupBackgroundTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
-            let worker = Task.detached(priority: .utility) { await local.includingBackgroundDiagnostics() }
+            let worker = Task.detached(priority: .utility) { try await local.includingBackgroundDiagnostics() }
             let result = await withTaskCancellationHandler {
-                await worker.value
+                await worker.result
             } onCancel: {
                 worker.cancel()
             }
             guard let self, !Task.isCancelled else { return }
-            self.startup = result.items
-            self.startupNotes = result.notes
+            switch result {
+            case .success(let report):
+                self.startup = report.items
+                self.startupBackgroundFeedback = report.feedback
+            case .failure(let error):
+                self.startupBackgroundFeedback = .failed(error.localizedDescription)
+            }
             self.startupBackgroundTask = nil
         }
+    }
+
+    func stopStartupBackgroundRead() {
+        guard startupCheckingBackground else { return }
+        cancelStartupBackground()
+        startupBackgroundFeedback = .cancelled
     }
 
     fileprivate func cancelStartupBackground() {
@@ -2410,6 +2532,10 @@ final class AppStore: ObservableObject {
 
     func performStartup(_ request: StartupRequest) {
         guard !scanning && !startupWorking, let action = request.item.action else { return }
+        switch request.change {
+        case .toggle: guard action.canToggle, request.item.enabled != nil else { return }
+        case .remove: guard action.canRemove else { return }
+        }
         if case (.remove, .agent) = (request.change, action) {
             if let historyError {
                 startupError = "无法读取移除历史。\(historyError)"
@@ -2435,10 +2561,19 @@ final class AppStore: ObservableObject {
                         try agent.setEnabled(enabled, home: home)
                     case (.toggle(let enabled), .login(let item)):
                         try StartupLoginList(home: home).setEnabled(enabled, item: item)
+                    case (.toggle(let enabled), .daemon(let daemon)):
+                        try daemon.setEnabled(enabled)
+                    case (.toggle(let enabled), .assistant(let assistant)):
+                        guard assistant.isCurrent else {
+                            throw StartupError("后台助手的位置已更改，请重新扫描。")
+                        }
+                        try BackgroundAssistantService.setEnabled(enabled)
                     case (.remove, .agent(let agent)):
                         record = try agent.remove(home: home)
                     case (.remove, .login(let item)):
                         try StartupLoginList(home: home).remove(item)
+                    case (.remove, .daemon), (.remove, .assistant):
+                        break
                     }
                 } catch let failure {
                     error = failure.localizedDescription
@@ -2458,7 +2593,7 @@ final class AppStore: ObservableObject {
     func toggle(_ app: AppRecord) {
         guard canRemove(app) else { return }
         focusedAppID = app.id
-        let checked = removalCheck(for: app) != .all
+        let checked = !isBundleChecked(app)
         setBundleChecked(checked, for: app)
         setDependenciesChecked(checked, files: app.dependencies, for: app)
     }
@@ -2475,14 +2610,22 @@ final class AppStore: ObservableObject {
         setDependenciesChecked(true, files: app.dependencies, for: app)
     }
 
+    func canSetFocusedAssociationSelection(_ checked: Bool) -> Bool {
+        guard expertMode, !scanning, let app = selectedApp, canRemove(app) else { return false }
+        return app.dependencies.contains {
+            canRemove($0, from: app) && selectedAssociated.contains($0.id) != checked
+        }
+    }
+
+    func setFocusedAssociationSelection(_ checked: Bool) {
+        guard tab == .applications, canSetFocusedAssociationSelection(checked), let app = selectedApp else { return }
+        setDependenciesChecked(checked, files: app.dependencies, for: app)
+    }
+
     func selectAll() {
         switch tab {
         case .applications:
-            let apps = visibleApps.filter(canRemove)
-            selectedAppBundles.formUnion(apps.map(\.id))
-            selectedAssociated.formUnion(apps.flatMap(removableDependencies).map(\.id))
-        case .remains:
-            setRemainsChecked(true, files: remainsSections.flatMap(\.groups).flatMap(\.files))
+            setFocusedAssociationSelection(true)
         case .extensions:
             setExtensionsChecked(true, items: extensionMatches)
         default: break
@@ -2516,7 +2659,11 @@ final class AppStore: ObservableObject {
                                        }
                                        return .remainingFile(origin.identifier)
                                    } : nil,
-                                   scannedTarget: $0.removalTarget, finderAlias: $0.finderAlias)
+                                   scannedTarget: $0.removalTarget, finderAlias: $0.finderAlias,
+                                   reviewHeading: $0.remainsOrigin.map {
+                                       .init(id: "remains:" + $0.domain, title: $0.displayName, symbol: "tray")
+                                   },
+                                   reviewKind: $0.kind)
             })
         case .extensions:
             previewExtensions(visibleExtensions.filter { selectedExtensionIDs.contains($0.id) })
@@ -2540,15 +2687,18 @@ final class AppStore: ObservableObject {
             reviewMessage = "应用的标识或版本已变化，请重新扫描后选择。"
             return []
         }
+        let heading = RemovalReviewGroup.Heading.application(app.path, name: app.name)
         var items: [RemovalPreviewItem] = []
         if includeAll || selectedAppBundles.contains(app.id) {
-            items.append(RemovalPreviewItem(path: app.path, size: app.size, scannedTarget: target, applications: [source]))
+            items.append(RemovalPreviewItem(path: app.path, size: app.size, scannedTarget: target, applications: [source],
+                                            reviewHeading: heading, reviewKind: "应用程序本体"))
         }
         items += removableDependencies(app).filter { includeAll || selectedAssociated.contains($0.id) }
             .compactMap { item in
                 if let alias = item.finderAlias, let linked = alias.application {
                     return RemovalPreviewItem(path: item.path, size: item.size, itemCount: item.counts.total,
-                                              scannedTarget: alias.file, applications: [linked], finderAlias: alias)
+                                              scannedTarget: alias.file, applications: [linked], finderAlias: alias,
+                                              reviewHeading: heading, reviewKind: item.kind)
                 }
                 if let dock = item.dockItem {
                     guard let copy = app.installations.first(where: { $0.path.path == dock.url.path }),
@@ -2565,7 +2715,8 @@ final class AppStore: ObservableObject {
                 return RemovalPreviewItem(path: item.path, size: item.size, itemCount: item.counts.total,
                                           ownedLock: item.ownedLock, dockItem: item.dockItem,
                                           owner: .registeredApplications(item.helperIdentifiers),
-                                          scannedTarget: item.removalTarget, applications: applications)
+                                          scannedTarget: item.removalTarget, applications: applications,
+                                          reviewHeading: heading, reviewKind: item.kind)
             }
         return items
     }
@@ -2583,22 +2734,19 @@ final class AppStore: ObservableObject {
     }
 
     func canAcceptDrop(_ files: [URL]) -> Bool {
-        canOpenAppReview && !scanning && files.contains { url in
-            !TrashFolderWatcher.contains(url) && preferences.mayRemove(url)
-        }
+        canOpenAppReview && !scanning && files.contains { $0.isFileURL && $0.pathExtension.lowercased() == "app" }
     }
 
     func acceptDrop(_ files: [URL]) -> Bool {
         guard canAcceptDrop(files) else { return false }
-        let eligible = appReviewInputs(files)
-        guard !eligible.isEmpty else { return false }
-        prepareAppReview(eligible, origin: .drop)
+        let preferences = self.preferences
+        prepareAppReview(origin: .drop) { Self.appReviewInputs(files, preferences: preferences) }
         return true
     }
 
     func resetApps(_ files: [URL]) {
         guard canStartReset else { return }
-        let eligible = appReviewInputs(files)
+        let eligible = Self.appReviewInputs(files, preferences: preferences)
         guard !eligible.isEmpty else {
             reviewMessage = "没有找到可重置的应用程序。"
             return
@@ -2606,10 +2754,11 @@ final class AppStore: ObservableObject {
         prepareAppReview(eligible, origin: .reset)
     }
 
-    private func appReviewInputs(_ files: [URL]) -> [AppRemovalReview.Input] {
+    private nonisolated static func appReviewInputs(_ files: [URL], preferences: OrganizerPreferences) -> [AppRemovalReview.Input] {
         files.compactMap { url -> AppRemovalReview.Input? in
+            guard url.isFileURL, url.pathExtension.lowercased() == "app" else { return nil }
             let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
-            guard url.isFileURL, canonical.pathExtension.lowercased() == "app",
+            guard canonical.pathExtension.lowercased() == "app",
                   (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
                   !TrashFolderWatcher.contains(canonical),
                   preferences.mayRemove(canonical), let target = RemovalTarget(canonical), target.identity.isDirectory else { return nil }
@@ -2792,18 +2941,27 @@ final class AppStore: ObservableObject {
     }
 
     private func prepareAppReview(_ inputs: [AppRemovalReview.Input], origin: AppRemovalReview.Origin) {
-        var seen = Set<FileIdentity>()
-        let unique = inputs.filter { seen.insert($0.target.identity).inserted }
+        if origin == .trash { preparingTrashReview = inputs }
+        prepareAppReview(origin: origin) { inputs }
+    }
+
+    private func prepareAppReview(origin: AppRemovalReview.Origin,
+                                  loadInputs: @escaping @Sendable () -> [AppRemovalReview.Input]) {
         let installed = applications
         let dock = self.dock
-        if origin == .trash { preparingTrashReview = unique }
+        reviewPresentation.setPhase(.preparing)
         openingReview = true
         reviewMessage = nil
         resetReviewError = nil
         Task {
-            let review = await Task.detached(priority: .userInitiated) {
-                Scanner.shared.removalReview(for: unique, origin: origin, installed: installed, dock: dock)
+            let (review, unique) = await Task.detached(priority: .userInitiated) {
+                var seen = Set<FileIdentity>()
+                let unique = loadInputs().filter { seen.insert($0.target.identity).inserted }
+                let review = unique.isEmpty ? AppRemovalReview(origin: origin, groups: [])
+                    : Scanner.shared.removalReview(for: unique, origin: origin, installed: installed, dock: dock)
+                return (review, unique)
             }.value
+            defer { reviewPresentation.setPhase(.idle) }
             if origin == .trash { preparingTrashReview.removeAll() }
             openingReview = false
             guard canOpenAppReview else {
@@ -3128,7 +3286,8 @@ final class AppStore: ObservableObject {
                     reviewedFiles.append(RemovalPreviewItem(
                         path: target.url, size: item.size, itemCount: item.itemCount, ownedLock: locks.first,
                         owner: aliases.isEmpty ? .registeredApplications(registeredOwners) : nil,
-                        scannedTarget: target, applications: installations, finderAlias: aliases.first
+                        scannedTarget: target, applications: installations, finderAlias: aliases.first,
+                        reviewKind: item.kind, reviewName: item.name
                     ))
                 }
             }
@@ -3608,11 +3767,15 @@ final class AppStore: ObservableObject {
                 changed.append(item.id)
                 continue
             }
+            let heading = RemovalReviewGroup.Heading(id: "extension:" + item.kind.rawValue,
+                                                     title: item.kind.rawValue, symbol: "puzzlepiece.extension")
             valid.append(RemovalPreviewItem(path: item.path, size: item.size - (safari?.cacheSize ?? 0),
-                                            scannedTarget: target, legacySafari: safari))
+                                            scannedTarget: target, legacySafari: safari,
+                                            reviewHeading: heading, reviewName: item.displayName))
             if let safari, let cache = safari.cache {
                 valid.append(RemovalPreviewItem(path: cache.url, size: safari.cacheSize,
-                                                scannedTarget: cache, legacySafari: safari))
+                                                scannedTarget: cache, legacySafari: safari,
+                                                reviewHeading: heading, reviewKind: "缓存"))
             }
         }
         if !changed.isEmpty {
@@ -3701,74 +3864,29 @@ struct RootView: View {
     @EnvironmentObject var store: AppStore
     var body: some View {
         HStack(spacing: 0) {
-            Sidebar().frame(width: 208)
-            Divider().ignoresSafeArea()
+            Sidebar(navigation: store.navigation)
+                .frame(width: Theme.navigationWidth)
             VStack(spacing: 0) {
-                Header()
-                Divider()
-                if store.blockedScanFolderCount > 0 || !store.trashOffers.isEmpty || store.reviewMessage != nil {
-                    VStack(spacing: 0) {
-                        if store.blockedScanFolderCount > 0 {
-                            NoticeBanner(symbol: "exclamationmark.triangle.fill",
-                                         text: "有 \(store.blockedScanFolderCount) 个位置无法读取，扫描结果可能不完整。",
-                                         tint: Theme.caution) {
-                                Button("检查磁盘访问权限", action: store.openDiskAccessSettings)
-                            }
-                        }
-                        if !store.trashOffers.isEmpty {
-                            NoticeBanner(symbol: "trash", text: "\(store.trashOffers.count) 个应用已移到废纸篓") {
-                                Button("检查关联文件") { store.reviewTrashOffers() }.disabled(!store.canReviewTrashOffers)
-                                Button("忽略") { store.dismissTrashOffers() }
-                            }
-                        }
-                        if let message = store.reviewMessage {
-                            NoticeBanner(symbol: "info.circle.fill", text: message) {
-                                Button("关闭提示") { store.reviewMessage = nil }
-                            }
-                        }
-                    }
+                WorkspaceHeader(navigation: store.navigation)
+                VStack(spacing: 0) {
+                    notices
+                    WorkspacePages(navigation: store.navigation)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                switch store.tab {
-                case .applications: AppsPane()
-                case .remains: RemainsPane()
-                case .startup:
-                    StartupPane().onAppear { store.refreshStartup() }
-                case .extensions: ExtensionsPane()
-                case .openWith: OpenWithPane()
-                case .history: HistoryPane()
-                }
-                if store.tab != .history && store.tab != .startup && store.tab != .openWith {
-                    Divider()
-                    BottomBar()
-                }
+                .clipShape(RoundedRectangle(cornerRadius: Theme.workspaceRadius))
             }
-            .background(Theme.canvas.ignoresSafeArea())
+            .padding(.trailing, 10)
+            .padding(.bottom, 10)
         }
-        .frame(minWidth: 980, minHeight: 620)
-        .tint(Theme.accent)
-        .overlay {
-            if store.draggingApps {
-                ZStack {
-                    Theme.canvas.opacity(0.96)
-                    VStack(spacing: 12) {
-                        Image(systemName: "arrow.down.app").font(.system(size: 44, weight: .light)).foregroundStyle(Theme.accent)
-                        Text("松开以检查应用及其关联文件").font(.title2.weight(.semibold))
-                    }
-                }
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Theme.accent, style: StrokeStyle(lineWidth: 2, dash: [8, 6])).padding(12)
-                }
+        .background {
+            LinearGradient(colors: [Theme.navigation, Theme.chrome, Theme.inset],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
                 .ignoresSafeArea()
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-            }
-            if store.openingReview {
-                ProgressView("正在查找关联文件…")
-                    .padding(14)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-            }
         }
+        .frame(minWidth: 900, minHeight: 580)
+        .foregroundStyle(Theme.inkPrimary)
+        .tint(Theme.accent)
+        .overlay { AppReviewOverlay(presentation: store.reviewPresentation) }
         .sheet(isPresented: $store.showRemove, onDismiss: store.endRemovalSheet) {
             RemoveSheet().environmentObject(store).tint(Theme.accent)
                 .interactiveDismissDisabled(store.removalProgress != nil)
@@ -3780,82 +3898,189 @@ struct RootView: View {
         .sheet(item: $store.permissionsApp) { app in ApplicationPermissionsSheet(app: app).tint(Theme.accent) }
         .sheet(item: $store.infoApp) { app in AppInfoView(app: app).tint(Theme.accent) }
     }
-}
 
-struct Sidebar: View {
-    @EnvironmentObject var store: AppStore
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 10) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 32, height: 32)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("Clero").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.inkPrimary)
-                    Text("应用整理").font(.caption).foregroundStyle(Theme.inkTertiary)
+    private var notices: some View {
+        VStack(spacing: 0) {
+            if store.blockedScanFolderCount > 0 {
+                NoticeBanner(symbol: "exclamationmark.triangle",
+                             text: "有 \(store.blockedScanFolderCount) 个位置无法读取，扫描结果可能不完整。",
+                             tint: Theme.caution) {
+                    Button("检查磁盘访问权限", action: store.openDiskAccessSettings)
                 }
             }
-            .padding(.horizontal, 6).padding(.top, 4).padding(.bottom, 4)
-            ForEach(Tab.groups, id: \.title) { group in
-                SidebarGroupLabel(title: group.title)
-                ForEach(group.tabs) { tab in
-                    SidebarItem(title: tab.rawValue, symbol: tab.symbol, selected: store.tab == tab,
-                                badge: tab == .remains ? store.visibleRemains.count : 0) { store.tab = tab }
-                        .help(tab.subtitle)
+            if !store.trashOffers.isEmpty {
+                NoticeBanner(symbol: "trash", text: "\(store.trashOffers.count) 个应用已移到废纸篓") {
+                    Button("检查关联文件") { store.reviewTrashOffers() }.disabled(!store.canReviewTrashOffers)
+                    Button("忽略") { store.dismissTrashOffers() }
                 }
             }
-            Spacer()
-            if store.expertMode, store.queuedAppCount > 0 {
-                Label("已选 \(store.queuedAppCount) 个应用", systemImage: "checkmark.circle")
-                    .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.accentSoftText)
-                    .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.accentSoft))
-                    .padding(.bottom, 6)
-            }
-            Divider().padding(.bottom, 4)
-            HStack(spacing: 2) {
-                SidebarItem(title: "设置", symbol: "gearshape", selected: false) { store.showPreferences = true }
-                Button { store.showAbout = true } label: {
-                    Image(systemName: "info.circle").frame(width: 30, height: 30).contentShape(Rectangle())
+            if let message = store.reviewMessage {
+                NoticeBanner(symbol: "info.circle", text: message) {
+                    Button("关闭提示") { store.reviewMessage = nil }
                 }
-                .buttonStyle(.plain).foregroundStyle(.secondary)
-                .accessibilityLabel("关于 Clero").help("关于 Clero（版本 \(AboutView.version)）")
             }
         }
-        .padding(.horizontal, 10).padding(.bottom, 10)
-        .background(SidebarMaterial().ignoresSafeArea())
     }
 }
 
-struct Header: View {
-    @EnvironmentObject var store: AppStore
+struct WorkspacePages: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject var navigation: WorkspaceNavigation
+    @State private var visited: Set<Tab> = []
+
     var body: some View {
-        HStack(spacing: 12) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(store.tab.rawValue).font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.inkPrimary)
-                Text(store.tab.subtitle).font(.system(size: 11.5)).foregroundStyle(Theme.inkTertiary).lineLimit(1)
+        let target = navigation.tab
+        ZStack {
+            ForEach(Tab.allCases) { tab in
+                let active = target == tab
+                if visited.contains(tab) {
+                    page(tab)
+                        .opacity(active ? 1 : 0)
+                        .allowsHitTesting(active)
+                        .accessibilityHidden(!active)
+                        .disabled(!active)
+                        .zIndex(active ? 1 : 0)
+                }
             }
-            Spacer()
-            SearchField(text: $store.search).frame(width: 220)
-            Button {
-                switch store.tab {
+            if !visited.contains(target) {
+                VStack(spacing: 9) {
+                    ProgressView().controlSize(.small)
+                    Text("正在打开\(target.rawValue)…").font(.callout).foregroundStyle(Theme.inkSecondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.canvas)
+                .zIndex(2)
+            }
+        }
+        .task(id: target) {
+            if !visited.contains(target) {
+                // Give the sidebar and header a frame before SwiftUI lays out a new page.
+                do { try await Task.sleep(for: .milliseconds(55)) }
+                catch { return }
+                guard !Task.isCancelled, navigation.tab == target else { return }
+                visited.insert(target)
+            }
+            guard !Task.isCancelled, navigation.tab == target else { return }
+            if target == .history { store.reloadVisibleHistory() }
+            if target == .startup && store.startup.isEmpty { store.refreshStartup() }
+        }
+    }
+
+    @ViewBuilder private func page(_ tab: Tab) -> some View {
+        switch tab {
+        case .applications: AppsPane()
+        case .remains: RemainsPane()
+        case .startup: StartupPane()
+        case .extensions: ExtensionsPane()
+        case .openWith: OpenWithPane()
+        case .history: HistoryPane()
+        }
+    }
+}
+
+struct Sidebar: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var navigation: WorkspaceNavigation
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 31, height: 31)
+                    .accessibilityHidden(true)
+                Text("Clero").font(.system(size: 21, weight: .semibold)).tracking(-0.55)
+            }
+            .padding(.leading, 8).padding(.top, 9).padding(.bottom, 7)
+
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(Tab.groups, id: \.title) { group in
+                    SidebarGroupLabel(title: group.title)
+                    ForEach(group.tabs) { tab in
+                        SidebarItem(title: tab.rawValue, symbol: tab.symbol, selected: navigation.tab == tab,
+                                    badge: tab == .remains ? store.visibleRemains.count : 0,
+                                    drawsSelection: false) {
+                            store.tab = tab
+                        }
+                        .help(tab.subtitle)
+                        .anchorPreference(key: SidebarRowBounds.self, value: .bounds) { [tab: $0] }
+                    }
+                }
+            }
+            .backgroundPreferenceValue(SidebarRowBounds.self) { rows in
+                GeometryReader { geometry in
+                    SidebarSelectionTrack(target: rows[navigation.tab].map { geometry[$0] }, animated: !reduceMotion)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+
+            Spacer(minLength: 10)
+
+            HStack(spacing: 0) {
+                SidebarItem(title: "设置", symbol: "gearshape", selected: false) {
+                    store.showPreferences = true
+                }
+                WorkspaceIconButton(title: "关于 Clero", symbol: "info.circle") {
+                    store.showAbout = true
+                }
+            }
+        }
+        .padding(.leading, 12).padding(.trailing, 10).padding(.bottom, 14)
+    }
+}
+
+struct WorkspaceHeader: View {
+    @EnvironmentObject private var store: AppStore
+
+    @ObservedObject var navigation: WorkspaceNavigation
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(navigation.tab.rawValue).font(Theme.pageTitle).tracking(-0.3)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 12)
+            SearchField(text: $store.search, prompt: searchPrompt)
+                .frame(width: 214)
+            WorkspaceIconButton(title: "重新扫描", symbol: "arrow.clockwise") {
+                switch navigation.tab {
                 case .startup: store.refreshStartup()
                 default: store.scan(resetApplicationFocus: true)
                 }
-            } label: { Image(systemName: "arrow.clockwise") }
-            .accessibilityLabel("重新扫描")
-            .help("重新扫描")
-            if store.tab == .remains {
-                remainsSortMenu
+            }
+        }
+        .padding(.leading, Theme.gutter).padding(.trailing, 4)
+        .frame(height: 53)
+    }
+
+    private var searchPrompt: String {
+        navigation.tab == .openWith ? "搜索文件类型或应用" : "搜索\(navigation.tab.rawValue)"
+    }
+}
+
+struct InventoryOptions: View {
+    @EnvironmentObject private var store: AppStore
+    let tab: Tab
+
+    var body: some View {
+        HStack(spacing: 7) {
+            switch tab {
+            case .applications:
+                Menu {
+                    ForEach(AppsFilter.allCases) { filter in
+                        menuOption(filter.rawValue, selected: store.appsFilter == filter) { store.appsFilter = filter }
+                    }
+                } label: { Image(systemName: "line.3.horizontal.decrease") }
+                .accessibilityLabel("应用程序筛选").help(store.appsFilter.rawValue)
+                applicationSortMenu
+            case .remains:
                 Menu {
                     ForEach(RemainsFilter.allCases) { filter in
-                        menuOption(filter.rawValue, selected: store.remainsFilter == filter) {
-                            store.remainsFilter = filter
-                        }
+                        menuOption(filter.rawValue, selected: store.remainsFilter == filter) { store.remainsFilter = filter }
                     }
-                } label: { Label(store.remainsFilter.rawValue, systemImage: "line.3.horizontal.decrease") }
-                .labelStyle(.titleAndIcon).fixedSize()
-                .accessibilityLabel("残留文件筛选")
-            } else if store.tab == .extensions {
+                } label: { Image(systemName: "line.3.horizontal.decrease") }
+                .accessibilityLabel("残留文件筛选").help(store.remainsFilter.rawValue)
+                remainsSortMenu
+            case .extensions:
                 Menu {
                     if store.hasNewestExtensions {
                         menuOption(ExtensionSort.newest.rawValue, selected: store.extensionSort == .newest) {
@@ -3869,19 +4094,14 @@ struct Header: View {
                         }
                     }
                 } label: { Image(systemName: "arrow.up.arrow.down") }
-                .accessibilityLabel("扩展排序")
-                .help(store.extensionSort.rawValue)
-            } else if store.tab == .applications {
-                applicationSortMenu
-                Menu {
-                    ForEach(AppsFilter.allCases) { filter in
-                        menuOption(filter.rawValue, selected: store.appsFilter == filter) { store.appsFilter = filter }
-                    }
-                } label: { Label(store.appsFilter.rawValue, systemImage: "line.3.horizontal.decrease") }
-                .labelStyle(.titleAndIcon).fixedSize()
-                .accessibilityLabel("应用程序筛选")
+                .accessibilityLabel("扩展排序").help(store.extensionSort.rawValue)
+            default:
+                EmptyView()
             }
-        }.padding(.horizontal, Theme.gutter).frame(height: 52).background(Theme.toolbar)
+        }
+        .controlSize(.small)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
     }
 
     private var remainsSortMenu: some View {
@@ -3910,18 +4130,13 @@ struct Header: View {
             ForEach(SortMode.allCases) { mode in
                 menuOption(mode.rawValue, selected: store.sort == mode) { store.sort = mode }
             }
-            if store.tab == .applications {
-                Divider()
-                ForEach(ApplicationGrouping.allCases) { grouping in
-                    menuOption(grouping.rawValue, selected: store.applicationGrouping == grouping) {
-                        store.applicationGrouping = store.applicationGrouping == grouping ? nil : grouping
-                    }
+            Divider()
+            ForEach(ApplicationGrouping.allCases) { grouping in
+                menuOption(grouping.rawValue, selected: store.applicationGrouping == grouping) {
+                    store.applicationGrouping = store.applicationGrouping == grouping ? nil : grouping
                 }
             }
-        } label: {
-            Label(String(store.sort.rawValue.split(separator: "：").first ?? ""), systemImage: "arrow.up.arrow.down")
-        }
-        .labelStyle(.titleAndIcon).fixedSize()
+        } label: { Image(systemName: "arrow.up.arrow.down") }
         .accessibilityLabel("排序")
         .help(store.sort.rawValue)
     }
@@ -3938,13 +4153,15 @@ struct AppRow: View {
     @EnvironmentObject var store: AppStore
     let app: AppRecord
     @Binding var showsPreview: Bool
+    private let dateFormat = Date.FormatStyle(date: .numeric, time: .omitted).locale(Locale(identifier: "zh-Hans"))
+
     var body: some View {
-        let check = store.removalCheck(for: app)
+        let checked = store.isBundleChecked(app)
         HStack(spacing: 10) {
             if store.expertMode {
-                CheckBox(state: check, label: "选择以移除", enabled: store.canRemove(app)) { store.toggle(app) }
+                CheckBox(state: checked ? .all : .none, label: "选择卸载 \(app.name)", enabled: store.canRemove(app)) { store.toggle(app) }
             }
-            Image(nsImage: NSWorkspace.shared.icon(forFile: app.path.path)).resizable().frame(width: 32, height: 32)
+            Image(nsImage: WorkspaceIcons.file(app.path)).resizable().frame(width: 32, height: 32)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(app.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
@@ -3959,10 +4176,11 @@ struct AppRow: View {
                     Text(humanSize(app.totalSize)).font(.system(size: 12, weight: .medium)).monospacedDigit()
                 }
                 if let lastOpened = app.lastOpened {
-                    Text(lastOpened.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh-Hans"))))
-                        .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(Theme.inkTertiary)
+                    Text(lastOpened.formatted(dateFormat))
+                        .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(Theme.inkTertiary).lineLimit(1)
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
         }.contentShape(Rectangle()).simultaneousGesture(TapGesture(count: 2).onEnded {
             store.launch(app)
         }).contextMenu {
@@ -3971,7 +4189,7 @@ struct AppRow: View {
             Button("显示简介") { store.infoApp = app }
             Button("快速查看") { showsPreview = FileIdentity(app.path) == app.identity }
             if store.expertMode {
-                Button(check == .all ? "取消勾选移除项目" : "选择以卸载") { store.toggle(app) }
+                Button(checked ? "取消勾选移除项目" : "选择以卸载") { store.toggle(app) }
                     .disabled(!store.canRemove(app))
             } else {
                 Button("卸载…") { store.previewAppRemoval(app) }.disabled(!store.canRemove(app))
@@ -3983,27 +4201,26 @@ struct AppRow: View {
         .popover(isPresented: $showsPreview) {
             FileQuickLookView(url: app.path).frame(width: 430, height: 330)
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, 7)
     }
 }
 
 struct AppsPane: View {
     @EnvironmentObject var store: AppStore
+    @Environment(\.isEnabled) private var isActive
     @FocusState private var isAppListFocused: Bool
     @State private var previewedAppID: String?
     var body: some View {
         let apps = store.visibleApps
         let sections = store.visibleAppSections(from: apps)
         let displayedApps = sections.isEmpty ? apps : sections.flatMap(\.apps)
-        HSplitView {
+        WorkspaceSplit {
             VStack(spacing: 0) {
                 PaneBar(title: store.appsFilter == .all ? "全部应用" : store.appsFilter.rawValue,
                         count: apps.count.formatted()) {
-                    Text("专家模式").font(.system(size: 12)).foregroundStyle(Theme.inkSecondary)
-                    Toggle("专家模式", isOn: $store.expertMode).labelsHidden().toggleStyle(.switch).controlSize(.mini)
-                        .help("逐个勾选应用本体和关联文件，可一次移除多个应用")
+                    InventoryOptions(tab: .applications)
                 }
-                Divider()
+                WorkspaceRule()
                 if store.scanning && store.applications.isEmpty {
                     VStack(spacing: 14) {
                         ProgressView().controlSize(.large)
@@ -4040,7 +4257,7 @@ struct AppsPane: View {
                     if let notice = store.sortPermissionNotice {
                         Text(notice).font(.caption).foregroundStyle(.secondary).padding(8)
                     }
-                    ScrollViewReader { scroll in
+                    InventoryScroll(selection: store.focusedAppID) {
                         List(selection: $store.focusedAppID) {
                             if sections.isEmpty {
                                 ForEach(apps) { app in appRow(app) }
@@ -4055,15 +4272,33 @@ struct AppsPane: View {
                         .listStyle(.inset)
                         .scrollContentBackground(.hidden)
                         .focusable()
-                        .noFocusRing()
                         .focused($isAppListFocused)
-                        .background(FileInspectionKeys(focused: isAppListFocused) { key in
-                            performAppKey(key, in: displayedApps, scroll: scroll)
+                        .background(FileInspectionKeys(focused: isActive && isAppListFocused) { key in
+                            performAppKey(key, in: displayedApps)
                         })
                     }
                 }
-            }.frame(minWidth: 360).background(Theme.surface)
-            AppDetail().frame(minWidth: 380)
+            }
+        } inspector: {
+            VStack(spacing: 0) {
+                PaneBar(title: "应用详情") {
+                    Picker("查看模式", selection: $store.expertMode) {
+                        Text("概览").tag(false)
+                        Text("专家模式").tag(true)
+                    }
+                    .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+                    .help("专家模式可逐个勾选应用和关联文件")
+                }
+                WorkspaceRule()
+                AppDetail()
+                BottomBar(tab: .applications)
+            }
+        }
+        .onChange(of: isActive) { active in
+            if !active {
+                isAppListFocused = false
+                previewedAppID = nil
+            }
         }
     }
 
@@ -4080,10 +4315,10 @@ struct AppsPane: View {
             isAppListFocused = true
         })
         .tag(app.id)
-        .pillRow(selected: store.focusedAppID == app.id)
+        .inventoryRow(selected: store.focusedAppID == app.id)
     }
 
-    private func performAppKey(_ key: FileInspectionKey, in apps: [AppRecord], scroll: ScrollViewProxy) -> Bool {
+    private func performAppKey(_ key: FileInspectionKey, in apps: [AppRecord]) -> Bool {
         switch key {
         case .quickLook:
             guard let app = store.selectedApp, FileIdentity(app.path) == app.identity else { return false }
@@ -4102,7 +4337,6 @@ struct AppsPane: View {
             if apps.indices.contains(next) {
                 let id = apps[next].id
                 store.focusedAppID = id
-                scroll.scrollTo(id)
             }
         }
         return true
@@ -4114,84 +4348,150 @@ struct AppDetail: View {
     var body: some View {
         if let app = store.selectedApp {
             let dependencies = app.dependencies.filter { !store.preferences.excludes($0.path, in: .applications) }
-            ScrollView {
-                let itemCount = dependencies.reduce(1) { $0 + $1.counts.total }
-                VStack(alignment: .leading, spacing: 18) {
-                    HStack(spacing: 14) {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: app.path.path)).resizable().frame(width: 64, height: 64)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text(app.name).font(.system(size: 20, weight: .semibold)).foregroundStyle(Theme.inkPrimary)
-                                    .lineLimit(2)
-                                if !app.version.isEmpty {
-                                    Pill(text: "版本 \(app.version)", tint: Theme.inkSecondary, fill: Theme.inset)
-                                }
-                            }
-                            Text(app.bundleID).font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(Theme.inkTertiary).lineLimit(1)
-                                .truncationMode(.middle).textSelection(.enabled)
-                        }
-                        Spacer(minLength: 0)
+            VStack(spacing: 0) {
+                appHeader(app)
+                    .padding(.horizontal, Theme.inspectorPadding)
+                    .padding(.top, 19).padding(.bottom, 15)
+                    .background(alignment: .top) {
+                        LinearGradient(colors: [Theme.detailWash, Theme.canvas],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing)
                     }
-                    HStack(spacing: 8) {
-                        Button { store.launch(app) } label: { Label("打开", systemImage: "arrow.up.forward.app") }
-                        Button { store.reveal(app) } label: { Label("在访达中显示", systemImage: "folder") }
-                        Button { store.infoApp = app } label: { Label("显示简介", systemImage: "info.circle") }
-                    }
-                    MetricsCard(metrics: [
-                        .init(value: store.associatedPending ? nil : humanSize(app.totalSize), caption: "占用空间"),
-                        .init(value: store.associatedPending ? nil : itemCount.formatted(), caption: "文件项目"),
-                        .init(value: lastOpenedDescription(app.lastOpened), caption: "上次打开"),
-                    ], breakdown: storageBreakdown(app, dependencies: dependencies),
-                       pendingNote: store.associatedPending ? "正在分析空间构成…" : nil)
-                    if store.expertMode {
-                        expertFiles(app, dependencies: dependencies)
-                    } else {
-                        SectionCard(title: "应用程序文件") {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("本体与关联文件")
-                                    Text("卸载前会列出每一项，由你确认。").font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if store.associatedPending {
-                                    ProgressView().controlSize(.small)
-                                    Text("正在查找关联文件…").font(.caption).foregroundStyle(.secondary)
-                                } else {
-                                    Button("查看 \(itemCount.formatted()) 个项目") { store.expertMode = true }
-                                        .help("在专家模式中查看文件")
-                                }
-                            }
-                        }
-                    }
-                    SectionCard(title: "基本信息") {
-                        InfoRow(label: "位置", value: (app.path.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath)
-                        if app.installationCompatibility.contains(.legacy32Bit) {
-                            Divider()
-                            InfoRow(label: "兼容性", value: "检测到旧式 32 位架构")
-                        }
-                        if app.installationCompatibility.contains(.launchServicesFlag) {
-                            Divider()
-                            InfoRow(label: "系统兼容性", value: "Launch Services 已标记为不兼容")
-                        }
-                    }
-                    HStack {
-                        Button("重置应用程序…") { store.resetApps([app.path]) }
-                            .disabled(!store.canRemove(app) || !store.canStartReset)
-                            .help("保留应用本体，只移除它的关联文件")
-                        Spacer()
+                WorkspaceRule()
+                ScrollView {
+                    let itemCount = dependencies.reduce(1) { $0 + $1.counts.total }
+                    LazyVStack(alignment: .leading, spacing: 19) {
+                        InspectorMetrics(metrics: [
+                            .init(value: store.associatedPending ? nil : humanSize(app.totalSize), caption: "占用空间"),
+                            .init(value: store.associatedPending ? nil : itemCount.formatted(), caption: "文件项目"),
+                            .init(value: lastOpenedDescription(app.lastOpened), caption: "上次打开"),
+                        ], breakdown: storageBreakdown(app, dependencies: dependencies),
+                           pendingNote: store.associatedPending ? "正在分析应用与关联文件…" : nil)
                         if store.expertMode {
-                            Button { store.previewAppRemoval(app) } label: {
-                                Label("预览移除…", systemImage: "trash")
-                            }.buttonStyle(DestructiveButtonStyle()).disabled(!store.canRemove(app))
+                            expertFiles(app, dependencies: dependencies)
+                        } else {
+                            fileSummary(app, dependencies: dependencies)
+                        }
+                        InspectorSection(title: "基本信息") {
+                            if !app.version.isEmpty {
+                                InfoRow(label: "版本", value: app.version)
+                            }
+                            InfoRow(label: "位置", value: (app.path.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath)
+                            if app.installationCompatibility.contains(.legacy32Bit) {
+                                Divider()
+                                InfoRow(label: "兼容性", value: "检测到旧式 32 位架构")
+                            }
+                            if app.installationCompatibility.contains(.launchServicesFlag) {
+                                Divider()
+                                InfoRow(label: "系统兼容性", value: "Launch Services 已标记为不兼容")
+                            }
+                        }
+                        HStack {
+                            Button("重置应用程序…") { store.resetApps([app.path]) }
+                                .disabled(!store.canRemove(app) || !store.canStartReset)
+                                .help("保留应用本体，只移除它的关联文件")
+                            Spacer()
+                            if store.expertMode {
+                                Button { store.previewAppRemoval(app) } label: {
+                                    Label("预览此应用的移除…", systemImage: "trash")
+                                }
+                                .buttonStyle(WorkspaceButtonStyle())
+                                .disabled(!store.canRemove(app) || store.scanning)
+                            }
                         }
                     }
-                }.padding(20)
+                    .padding(.horizontal, Theme.inspectorPadding)
+                    .padding(.bottom, Theme.inspectorPadding)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
+            .id(app.id)
         } else {
-            EmptyState(symbol: "app.dashed", title: "选择一个应用程序", message: "关联文件与应用详情会显示在这里。")
+            EmptyState(symbol: "app.dashed", title: "选择一个应用程序", message: "选择列表中的应用，查看安装信息和关联文件。")
         }
+    }
+
+    private func appHeader(_ app: AppRecord) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                appIdentity(app).fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 8)
+                appActions(app)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                appIdentity(app)
+                appActions(app)
+            }
+        }
+    }
+
+    private func appIdentity(_ app: AppRecord) -> some View {
+        InspectorHeading(title: app.name, subtitle: app.bundleID) {
+            Image(nsImage: WorkspaceIcons.file(app.path))
+                .resizable().frame(width: 54, height: 54).accessibilityHidden(true)
+        }
+    }
+
+    private func appActions(_ app: AppRecord) -> some View {
+        HStack(spacing: 1) {
+            WorkspaceIconButton(title: "打开", symbol: "arrow.up.right") { store.launch(app) }
+            WorkspaceIconButton(title: "在访达中显示", symbol: "folder") { store.reveal(app) }
+            WorkspaceIconButton(title: "显示简介", symbol: "info.circle") { store.infoApp = app }
+        }
+        .padding(3)
+        .background(Theme.surface, in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1).allowsHitTesting(false))
+        .fixedSize()
+    }
+
+    private func fileSummary(_ app: AppRecord, dependencies: [DepRecord]) -> some View {
+        let groups = Dictionary(grouping: dependencies, by: \.kind)
+        return InspectorSection(title: "应用程序文件") {
+            summaryRow("应用程序本体", symbol: "app", detail: humanSize(app.size))
+            if store.associatedPending {
+                ProgressView("正在查找关联文件…").controlSize(.small)
+            } else {
+                ForEach(groups.keys.sorted(), id: \.self) { kind in
+                    let files = groups[kind] ?? []
+                    WorkspaceRule()
+                    summaryRow(kind, symbol: fileSummarySymbol(kind, files: files), detail: fileSummaryDetail(files))
+                }
+                Button { store.expertMode = true } label: {
+                    Label("查看文件明细", systemImage: "list.bullet")
+                }
+                .buttonStyle(WorkspaceButtonStyle())
+                .help("在专家模式中查看并选择具体文件")
+            }
+        }
+    }
+
+    private func summaryRow(_ title: String, symbol: String, detail: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol).frame(width: 18).foregroundStyle(Theme.inkSecondary).accessibilityHidden(true)
+            Text(title)
+            Spacer()
+            Text(detail).foregroundStyle(Theme.inkTertiary).monospacedDigit()
+        }
+        .font(.system(size: 12))
+        .frame(minHeight: 22)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func fileSummarySymbol(_ kind: String, files: [DepRecord]) -> String {
+        if files.contains(where: { $0.dockItem != nil }) { return "dock.rectangle" }
+        switch Theme.Storage.of(kind: kind) {
+        case .bundle: return "app"
+        case .copies: return "plus.square.on.square"
+        case .support: return "folder"
+        case .caches: return "internaldrive"
+        case .other: return "doc"
+        }
+    }
+
+    private func fileSummaryDetail(_ files: [DepRecord]) -> String {
+        if files.contains(where: { $0.dockItem != nil }) {
+            return "\(files.count.formatted()) 项"
+        }
+        return humanSize(files.reduce(0) { $0 + $1.size })
     }
 
     /// The app's space by kind of file, largest groups only where they hold something.
@@ -4210,8 +4510,8 @@ struct AppDetail: View {
         let bundleSelection = Binding(
             get: { store.isBundleChecked(app) },
             set: { store.setBundleChecked($0, for: app) })
-        return SectionCard(title: "应用程序文件") {
-            VStack(alignment: .leading, spacing: 8) {
+        return InspectorSection(title: "应用程序文件") {
+            LazyVStack(alignment: .leading, spacing: 8) {
                 fileControls("应用程序本体", selection: bundleSelection, selectable: store.canRemove(app), size: app.size,
                              path: app.path)
                     .modifier(FileInspectionRow(url: app.path, removal: store.canRemove(app) ? bundleSelection : nil) {
@@ -4318,6 +4618,12 @@ struct AppDetail: View {
 }
 
 struct HistoryPane: View {
+    private enum Scope: Hashable {
+        case all
+        case session(UUID)
+    }
+
+    @State private var scope: Scope? = .all
     @EnvironmentObject var store: AppStore
     @State private var day: Date?
     @State private var clearDay: Date?
@@ -4344,91 +4650,49 @@ struct HistoryPane: View {
     var body: some View {
         let groups = Dictionary(grouping: matching, by: \.session)
         let sessions = groups.values.sorted { $0[0].date > $1[0].date }
-        let statuses = Dictionary(uniqueKeysWithValues: matching.map { ($0.id, store.restoreStatus(for: $0)) })
-        let available = RestorationPlan(entries: matching, statuses: statuses)
-        let selected = RestorationPlan(entries: matching.filter { store.selectedHistory.contains($0.id) }, statuses: statuses)
-        VStack(spacing: 0) {
-            HStack {
-                Picker("日期", selection: $day) {
-                    Text("全部日期").tag(nil as Date?)
-                    ForEach(dates, id: \.self) { date in
-                        Text(date.formatted(dateFormat)).tag(Optional(date))
-                    }
-                }.fixedSize()
-                Spacer()
-                Text("\(matching.count) 项").foregroundStyle(.secondary)
-            }.controlSize(.small).padding(.horizontal, 14).frame(height: 36)
-            Divider()
-            if let error = store.historyError {
-                EmptyState(symbol: "exclamationmark.triangle", title: "无法读取移除历史",
-                           message: "\(error)\n旧记录会保留在原文件夹中，文件名以 history-unreadable 开头。") {
-                    Button("另存旧记录并重新开始") { store.setAsideUnreadableHistory() }
-                }
-            } else if matching.isEmpty {
-                EmptyState(symbol: "clock.arrow.circlepath",
-                           title: store.removals.isEmpty ? "暂无移除记录" : "没有符合条件的记录",
-                           message: store.removals.isEmpty ? "移除过的应用和文件会记录在这里，移到废纸篓的可以恢复。" : nil)
-            } else {
-                List(selection: $store.selectedHistory) {
-                    ForEach(sessions, id: \.[0].session) { session in
-                        Section {
-                            ForEach(session) { entry in
-                                HStack(spacing: 12) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(entry.name)
-                                        Text(entry.displayPath)
-                                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                    }
-                                    Spacer()
-                                    if entry.dockRemoval == nil { Text(humanSize(entry.size)).font(.caption) }
-                                    Text(available.dependencies[entry.id] != nil ? "需先恢复父文件夹"
-                                         : (statuses[entry.id] ?? .trashUnavailable).rawValue).font(.caption)
-                                        .foregroundStyle(.secondary).frame(minWidth: 96, alignment: .trailing)
-                                }
-                                .tag(entry.id)
-                                .pillRow(selected: store.selectedHistory.contains(entry.id))
-                                .padding(.vertical, 3)
-                                .contextMenu {
-                                    if statuses[entry.id] == .restored, entry.original != nil {
-                                        Button("在访达中显示已恢复的文件") { revealRestored(entry) }
-                                    } else if let item = entry.trashed, item.isCurrent {
-                                        Button("在访达中显示") { if item.isCurrent { NSWorkspace.shared.activateFileViewerSelecting([item.url]) } }
-                                    } else if let held = entry.crossVolumeRestore?.heldFile(for: entry.trashed), held.isCurrent {
-                                        Button("在访达中显示保留的废纸篓文件") {
-                                            if held.isCurrent { NSWorkspace.shared.activateFileViewerSelecting([held.url]) }
-                                        }
-                                    } else if let staged = entry.crossVolumeRestore?.stagedFile(for: entry.original), staged.isCurrent {
-                                        Button("在访达中显示恢复暂存文件") {
-                                            if staged.isCurrent { NSWorkspace.shared.activateFileViewerSelecting([staged.url]) }
-                                        }
-                                    }
-                                }
+        let displayed = sessions.filter { scope == .all || scope == .session($0[0].session) }
+        WorkspaceSplit {
+            VStack(spacing: 0) {
+                PaneBar(title: "移除批次", count: sessions.count.formatted()) {
+                    Menu {
+                        Picker("日期", selection: $day) {
+                            Text("全部日期").tag(nil as Date?)
+                            ForEach(dates, id: \.self) { date in
+                                Text(date.formatted(dateFormat)).tag(Optional(date))
                             }
-                        } header: {
-                            Text(session[0].date.formatted(sessionFormat) + (session[0].operation == .reset ? " · 重置应用程序" : ""))
-                                .contextMenu { historyMenu(for: session[0].date) }
                         }
-                    }
-                }.listStyle(.inset).scrollContentBackground(.hidden).background(Theme.surface)
-            }
-            Divider()
-            HStack {
-                Menu("管理历史") { historyMenu(for: day) }
-                    .fixedSize()
-                    .disabled(!store.canClearHistory)
-                Button("选择可恢复项目") {
-                    store.selectedHistory = Set(available.ordered.map(\.id))
-                }.disabled(available.ordered.isEmpty)
-                Spacer()
-                Button("恢复到原位置…") {
-                    store.selectedHistory.formIntersection(matching.map(\.id))
-                    store.previewRestore()
+                    } label: { Image(systemName: "calendar") }
+                    .menuStyle(.borderlessButton).controlSize(.small)
+                    .accessibilityLabel("按日期筛选").help(day?.formatted(dateFormat) ?? "全部日期")
                 }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(selected.ordered.isEmpty)
-            }.padding(.horizontal, 16).frame(height: 52)
+                WorkspaceRule()
+                if !sessions.isEmpty {
+                    InventoryScroll(selection: scope) {
+                        List(selection: $scope) {
+                            historyRow(title: "全部批次", count: matching.count, symbol: "clock", scope: .all)
+                            ForEach(sessions, id: \.[0].session) { entries in
+                                let first = entries[0]
+                                historyRow(title: first.date.formatted(sessionFormat), count: entries.count,
+                                           symbol: first.operation == .reset ? "arrow.counterclockwise" : "trash",
+                                           scope: .session(first.session))
+                                .contextMenu { historyMenu(for: first.date) }
+                            }
+                        }
+                        .listStyle(.inset).scrollContentBackground(.hidden)
+                    }
+                }
+            }
+        } inspector: {
+            VStack(spacing: 0) {
+                PaneBar(title: "移除记录", count: displayed.flatMap { $0 }.count.formatted()) {}
+                WorkspaceRule()
+                historyDetails(displayed)
+            }
         }
-        .onAppear { store.reloadVisibleHistory() }
+        .onChange(of: sessions.map { $0[0].session }) { ids in
+            if case .session(let id) = scope, !ids.contains(id) { scope = .all }
+        }
+        .onChange(of: scope) { if $0 == nil { scope = .all } }
         .onChange(of: dates) { newDates in
             if let day, !newDates.contains(day) { self.day = nil }
         }
@@ -4446,6 +4710,100 @@ struct HistoryPane: View {
             Button("好", role: .cancel) { }
         } message: { message in
             Text(message)
+        }
+    }
+
+    private func historyRow(title: String, count: Int, symbol: String, scope option: Scope) -> some View {
+        HStack(spacing: 9) {
+            InspectorGlyph(symbol: symbol, size: 29)
+            Text(title).lineLimit(1)
+            Spacer(minLength: 4)
+            Text("\(count) 项").font(.caption).monospacedDigit().foregroundStyle(Theme.inkTertiary)
+        }
+        .padding(.vertical, 5)
+        .tag(option)
+        .id(option)
+        .inventoryRow(selected: scope == option)
+    }
+
+    private func historyDetails(_ sessions: [[RemovalEntry]]) -> some View {
+        let entries = sessions.flatMap { $0 }
+        let entryIDs = Set(entries.map(\.id))
+        let statuses = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, store.restoreStatus(for: $0)) })
+        let available = RestorationPlan(entries: entries, statuses: statuses)
+        let selected = RestorationPlan(entries: entries.filter { store.selectedHistory.contains($0.id) }, statuses: statuses)
+
+        return VStack(spacing: 0) {
+            if let error = store.historyError {
+                EmptyState(symbol: "exclamationmark.triangle", title: "无法读取移除历史",
+                           message: "\(error)\n旧记录会保留在原文件夹中，文件名以 history-unreadable 开头。") {
+                    Button("另存旧记录并重新开始") { store.setAsideUnreadableHistory() }
+                }
+            } else if entries.isEmpty {
+                EmptyState(symbol: "clock.arrow.circlepath",
+                           title: store.removals.isEmpty ? "暂无移除记录" : "没有符合条件的记录",
+                           message: store.removals.isEmpty ? "移到废纸篓的项目可以在这里恢复。" : "试试更改搜索词或日期。")
+            } else {
+                List(selection: $store.selectedHistory) {
+                    ForEach(sessions, id: \.[0].session) { session in
+                        Section {
+                            ForEach(session) { entry in
+                                let status = statuses[entry.id] ?? .trashUnavailable
+                                historyEntry(entry, status: status, needsParent: available.dependencies[entry.id] != nil)
+                            }
+                        } header: {
+                            Text(session[0].date.formatted(sessionFormat) + (session[0].operation == .reset ? " · 重置应用程序" : ""))
+                                .contextMenu { historyMenu(for: session[0].date) }
+                        }
+                    }
+                }
+                .listStyle(.inset).scrollContentBackground(.hidden)
+            }
+            WorkspaceFooter {
+                Menu("管理历史") { historyMenu(for: day) }
+                    .fixedSize().disabled(!store.canClearHistory)
+                Button("选择可恢复项目") { store.selectedHistory = Set(available.ordered.map(\.id)) }
+                    .disabled(available.ordered.isEmpty)
+                Spacer(minLength: 4)
+                Button("恢复到原位置…") {
+                    store.selectedHistory.formIntersection(entryIDs)
+                    store.previewRestore()
+                }
+                .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                .disabled(selected.ordered.isEmpty)
+            }
+        }
+    }
+
+    private func historyEntry(_ entry: RemovalEntry, status: RestoreStatus, needsParent: Bool) -> some View {
+        HStack(spacing: 9) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.name).lineLimit(1)
+                Text(entry.displayPath)
+                    .font(.caption).foregroundStyle(Theme.inkTertiary).lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: 6)
+            if entry.dockRemoval == nil { Text(humanSize(entry.size)).font(.caption).monospacedDigit() }
+            Text(needsParent ? "需先恢复父文件夹" : status.rawValue).font(.caption)
+                .foregroundStyle(Theme.inkTertiary).frame(minWidth: 76, alignment: .trailing)
+        }
+        .tag(entry.id)
+        .inventoryRow(selected: store.selectedHistory.contains(entry.id))
+        .padding(.vertical, 6)
+        .contextMenu {
+            if status == .restored, entry.original != nil {
+                Button("在访达中显示已恢复的文件") { revealRestored(entry) }
+            } else if let item = entry.trashed, item.isCurrent {
+                Button("在访达中显示") { if item.isCurrent { NSWorkspace.shared.activateFileViewerSelecting([item.url]) } }
+            } else if let held = entry.crossVolumeRestore?.heldFile(for: entry.trashed), held.isCurrent {
+                Button("在访达中显示保留的废纸篓文件") {
+                    if held.isCurrent { NSWorkspace.shared.activateFileViewerSelecting([held.url]) }
+                }
+            } else if let staged = entry.crossVolumeRestore?.stagedFile(for: entry.original), staged.isCurrent {
+                Button("在访达中显示恢复暂存文件") {
+                    if staged.isCurrent { NSWorkspace.shared.activateFileViewerSelecting([staged.url]) }
+                }
+            }
         }
     }
 
@@ -4491,304 +4849,66 @@ struct HistoryPane: View {
 
 struct BottomBar: View {
     @EnvironmentObject var store: AppStore
-    var selectedCount: Int {
-        switch store.tab {
+    let tab: Tab
+    var remainsGroup: RemainsGroup? = nil
+
+    private var selectedCount: Int {
+        switch tab {
         case .applications: return store.queuedAppCount
         case .remains: return store.selectedRemains.count
         case .extensions: return store.selectedExtensions.count
         default: return 0
         }
     }
+
     var body: some View {
-        let basicApps = store.tab == .applications && !store.expertMode
-        HStack(spacing: 10) {
-            if !basicApps {
-                Button("全选") { store.selectAll() }
-                    .disabled(store.tab == .extensions && !store.extensionMatches.contains(where: store.canRemoveExtension))
-                Button("取消全选") { store.deselectAll() }
-                    .disabled(store.tab == .extensions && selectedCount == 0)
+        let basicApps = tab == .applications && !store.expertMode
+        let count = selectedCount
+        WorkspaceFooter {
+            if basicApps {
+                if let app = store.selectedApp {
+                    Label(app.name, systemImage: "app")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.inkSecondary).lineLimit(1)
+                }
+            } else {
+                if tab == .applications {
+                    Button("全选关联文件") { store.setFocusedAssociationSelection(true) }
+                        .disabled(!store.canSetFocusedAssociationSelection(true))
+                        .help("勾选当前应用右栏中的关联文件")
+                    Button("清除关联选择") { store.setFocusedAssociationSelection(false) }
+                        .disabled(!store.canSetFocusedAssociationSelection(false))
+                } else if tab == .remains {
+                    let files = remainsGroup?.files.filter(store.canRemoveRemains) ?? []
+                    Button("全选当前来源") { store.setRemainsChecked(true, files: files) }
+                        .disabled(!files.contains { !store.selectedDeps.contains($0.id) })
+                    Button("清除当前来源选择") { store.setRemainsChecked(false, files: files) }
+                        .disabled(!files.contains { store.selectedDeps.contains($0.id) })
+                } else {
+                    Button("全选") { store.selectAll() }
+                        .disabled(tab == .extensions && !store.extensionMatches.contains(where: store.canRemoveExtension))
+                    Button("取消全选") { store.deselectAll() }.disabled(count == 0)
+                }
+                if count > 0 {
+                    Text(tab == .applications ? "涉及 \(count) 个应用" : "已选 \(count) 项")
+                        .font(.system(size: 11, weight: .medium)).monospacedDigit()
+                        .foregroundStyle(Theme.accentSoftText).lineLimit(1)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Theme.accentSoft, in: Capsule())
+                }
             }
-            Spacer()
+            Spacer(minLength: 0)
             if basicApps {
                 Button {
                     if let app = store.selectedApp { store.previewAppRemoval(app) }
-                } label: { Label("卸载…", systemImage: "trash") }
-                .buttonStyle(DestructiveButtonStyle())
+                } label: { Label("预览卸载…", systemImage: "trash") }
+                .buttonStyle(WorkspaceButtonStyle(prominent: true))
                 .help("先预览要移除的文件，再确认")
-                .disabled(store.selectedApp.map(store.canRemove) != true)
-            } else if store.tab == .applications || store.tab == .remains || store.tab == .extensions {
-                Text(selectedCount > 0 ? "已选 \(selectedCount) 项" : "未选择项目").font(.system(size: 12))
-                    .foregroundStyle(Theme.inkSecondary).monospacedDigit()
-                Button { store.removeSelected() } label: { Label("移除所选…", systemImage: "trash") }
-                    .buttonStyle(DestructiveButtonStyle()).disabled(selectedCount == 0)
-            }
-        }
-        .padding(.horizontal, Theme.gutter).frame(height: 50)
-        .background(Theme.toolbar)
-    }
-}
-
-struct RemoveSheet: View {
-    @EnvironmentObject var store: AppStore
-    private var fileCount: Int { store.previewItemCount - store.previewDockCount }
-    private var permanent: Bool { !store.restoring && fileCount > 0 && store.previewRemovalMethod == .permanent }
-    private var resetting: Bool { store.appRemovalReview?.origin == .reset }
-
-    private var title: String {
-        if !store.lastRemoved.isEmpty {
-            if store.restoring { return "恢复结果" }
-            return resetting ? "重置结果" : "移除结果"
-        }
-        if store.restoring { return "预览要恢复的项目" }
-        if resetting { return "重置应用程序" }
-        return permanent ? "永久删除所选项目？" : "预览要移除的项目"
-    }
-
-    private var actionTitle: String {
-        if store.restoring { return "恢复" }
-        if permanent { return "永久删除" }
-        if store.previewDockCount > 0 { return "移除" }
-        return resetting ? "重置" : "移到废纸篓"
-    }
-
-    private var retryTitle: String {
-        if store.needsRemovalHistorySave && store.previewItemCount == 0 { return "重试保存移除记录" }
-        if store.wasRemovalStopped {
-            if permanent { return "继续永久删除" }
-            return resetting ? "继续重置" : "继续移除"
-        }
-        if permanent { return "重试永久删除" }
-        return resetting ? "重试重置" : "重试移除"
-    }
-
-    var body: some View {
-        if let progress = store.removalProgress {
-            removalInProgress(progress)
-        } else if !store.runningRemovalApps.isEmpty {
-            runningApplications
-        } else {
-            preview
-        }
-    }
-
-    private func removalInProgress(_ progress: RemovalProgress) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            if progress.total == 0 {
-                ProgressView(store.restoring ? "正在保存恢复记录…" : "正在保存移除记录…").controlSize(.small)
+                .disabled(store.scanning || store.selectedApp.map(store.canRemove) != true)
             } else {
-                Text(store.restoring ? "正在恢复项目" : resetting ? "正在重置应用程序" : "正在移除项目").font(.title2.bold())
-                ProgressView(value: Double(progress.processed), total: Double(progress.total))
-                Text("已处理 \(progress.processed.formatted()) / \(progress.total.formatted()) 项")
-                    .foregroundStyle(.secondary)
-                if let path = progress.currentPath {
-                    Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
-                }
-                Divider()
-                HStack {
-                    if progress.stopRequested { Text("正在停止，等待当前项目处理完成。") }
-                    Spacer()
-                    Button("停止") { store.stopRemoval() }
-                        .keyboardShortcut(.cancelAction)
-                        .disabled(progress.stopRequested)
-                }
+                Button { store.removeSelected() } label: { Label("预览移除…", systemImage: "trash") }
+                    .buttonStyle(WorkspaceButtonStyle(prominent: true)).disabled(store.scanning || count == 0)
             }
-        }.padding(24).frame(width: 560)
-    }
-
-    private var runningApplications: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("移除前请退出应用程序").font(.title2.bold())
-            Text("退出所列应用后，可以继续移除。")
-                .foregroundStyle(.secondary)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(store.runningRemovalApps) { app in
-                        HStack(spacing: 8) {
-                            Image(nsImage: app.process.icon ?? NSWorkspace.shared.icon(forFile: app.target.url.path))
-                                .resizable().frame(width: 24, height: 24)
-                                .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(app.name)
-                                Text(app.target.url.path).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                        }
-                    }
-                }
-            }.frame(maxHeight: 140)
-            if store.quittingRemovalApps {
-                ProgressView("正在等待应用退出…").controlSize(.small)
-            } else if let message = store.removalQuitError {
-                Text(message).foregroundStyle(.secondary)
-            }
-            Divider()
-            HStack {
-                Spacer()
-                Button("取消") { store.cancelRunningRemoval() }.keyboardShortcut(.cancelAction)
-                Button("强制退出并移除", role: .destructive) { store.forceQuitForRemoval() }
-                    .disabled(store.quittingRemovalApps)
-                Button("继续移除") { store.confirmPreview() }
-                    .disabled(store.quittingRemovalApps)
-            }
-        }.padding(24).frame(width: 560)
-    }
-
-    private var preview: some View {
-        let files = fileCount.formatted()
-        let icons = store.previewDockCount.formatted()
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                let calm = store.restoring || !store.lastRemoved.isEmpty
-                Image(systemName: store.restoring ? "arrow.uturn.backward" : "trash")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(calm ? Theme.accentSoftText : Theme.destructiveText)
-                    .frame(width: 38, height: 38)
-                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(calm ? Theme.accentSoft : Theme.destructiveSoft))
-                    .accessibilityHidden(true)
-                Text(title).font(.system(size: 17, weight: .semibold)).foregroundStyle(Theme.inkPrimary)
-            }
-            if store.lastRemoved.isEmpty {
-                if store.appRemovalReview?.origin == .trash {
-                    Text("应用已在废纸篓。请选择要移除的关联文件。").foregroundStyle(.secondary)
-                }
-                if resetting {
-                    Text("应用程序及其「应用程序支持」目录会保留。").foregroundStyle(.secondary)
-                }
-                if fileCount > 0 {
-                    Text(store.restoring
-                        ? "将从废纸篓恢复 \(files) 个项目到原位置。"
-                        : permanent ? "将永久删除 \(files) 个项目，无法恢复。" : "将把 \(files) 个项目移到废纸篓。")
-                        .foregroundStyle(.secondary)
-                }
-                if store.previewDockCount > 0 {
-                    Text(store.restoring ? "将恢复 \(icons) 个 Dock 图标。" : "将从 Dock 移除 \(icons) 个图标。")
-                        .foregroundStyle(.secondary)
-                }
-                if store.previewUpdatesSafariRegistration {
-                    Text("移除扩展文件后，也会清除对应的 Safari 注册条目。").foregroundStyle(.secondary)
-                }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 9) {
-                        if let review = store.appRemovalReview, !store.isRemovalRetry {
-                            ForEach(review.visibleGroups) { group in
-                                HStack(spacing: 8) {
-                                    Image(nsImage: NSWorkspace.shared.icon(forFile: group.app.path.path)).resizable()
-                                        .frame(width: 20, height: 20).accessibilityHidden(true)
-                                    Text(group.app.name).font(.system(size: 13, weight: .semibold))
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 8).frame(minHeight: 30)
-                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.inset))
-                                ForEach(group.items) { item in reviewRow(item) }
-                            }
-                        } else {
-                            ForEach(store.removalPreview, id: \.path) { url in
-                                if let target = store.directoryInRemovalPreview(at: url) {
-                                    DirectoryDisclosure(url: url, expectedIdentity: target.identity, showsPaths: true) {
-                                        previewPath(url)
-                                    }
-                                } else {
-                                    previewPath(url)
-                                }
-                            }
-                            ForEach(store.dockPreview) { item in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Dock 图标 · " + item.name)
-                                    Text(item.url.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                                }
-                            }
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
-                }.frame(minHeight: 130, maxHeight: 260)
-                .background(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).fill(Theme.card))
-                .overlay(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
-                if let message = store.resetReviewError {
-                    Text(message).foregroundStyle(Theme.destructiveText)
-                }
-            } else {
-                Text(store.lastRemoved).textSelection(.enabled)
-                if !store.removalFailures.isEmpty {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 10) {
-                            ForEach(store.removalFailures) { failure in
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(failure.url.path).font(.callout).textSelection(.enabled)
-                                    Text(failure.message).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.frame(maxHeight: 195)
-                }
-            }
-            Divider()
-            HStack {
-                Spacer()
-                Button(store.lastRemoved.isEmpty ? "取消" : "完成") { store.showRemove = false }.keyboardShortcut(.cancelAction)
-                if store.lastRemoved.isEmpty {
-                    let blocked = store.appRemovalReview != nil && !store.isRemovalRetry && store.reviewSelection.isEmpty
-                    if store.restoring {
-                        Button(actionTitle) { store.confirmPreview() }.buttonStyle(.borderedProminent).disabled(blocked)
-                    } else {
-                        Button { store.confirmPreview() } label: { Label(actionTitle, systemImage: "trash") }
-                            .buttonStyle(DestructiveButtonStyle()).disabled(blocked)
-                    }
-                } else if store.canRetryRestore {
-                    let title = store.needsRestoreHistorySave && fileCount + store.previewDockCount == 0 ? "重试保存恢复记录"
-                        : store.wasRestoreStopped ? "继续恢复" : "重试恢复"
-                    Button(title) { store.retryRestore() }
-                } else if store.canRetryRemoval {
-                    Button(retryTitle, role: permanent ? .destructive : nil) { store.retryRemoval() }
-                }
-            }
-        }.padding(24).frame(width: 560).background(Theme.canvas)
-    }
-
-    @ViewBuilder private func previewPath(_ url: URL) -> some View {
-        let label = Text(url.path).font(.callout).textSelection(.enabled)
-        if store.restoring {
-            label
-        } else {
-            label.modifier(FileInspectionRow(url: url) { EmptyView() })
-        }
-    }
-
-    @ViewBuilder private func reviewRow(_ item: AppRemovalReview.Item) -> some View {
-        if case .file(let target) = item.target, target.identity.isDirectory, item.itemCount > 1 {
-            DirectoryDisclosure(url: target.url, expectedIdentity: target.identity, showsPaths: true) {
-                reviewSelection(item)
-            }
-        } else {
-            reviewSelection(item)
-        }
-    }
-
-    @ViewBuilder private func reviewSelection(_ item: AppRemovalReview.Item) -> some View {
-        let selected = Binding(
-            get: { store.reviewSelection.contains(item.id) },
-            set: { selected in
-                if selected { store.reviewSelection.insert(item.id) }
-                else { store.reviewSelection.remove(item.id) }
-            }
-        )
-        let row = HStack(alignment: .top, spacing: 8) {
-            CheckBox(isOn: selected, label: item.kind + " · " + item.name)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(item.name).font(.system(size: 13)).lineLimit(1)
-                    Pill(text: item.kind)
-                }
-                Text((item.target.url.path as NSString).abbreviatingWithTildeInPath)
-                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.inkTertiary)
-                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-            }
-            Spacer(minLength: 8)
-            Text(humanSize(item.size)).font(.system(size: 11.5)).monospacedDigit().foregroundStyle(Theme.inkSecondary)
-        }
-        if case .file(let target) = item.target {
-            row.modifier(FileInspectionRow(url: target.url, removal: selected) { EmptyView() })
-        } else {
-            row
         }
     }
 }
@@ -4801,13 +4921,16 @@ struct AboutView: View {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 96, height: 96)
                 .accessibilityHidden(true)
             Text("Clero").font(.system(size: 24, weight: .semibold)).padding(.top, 6)
-            Text("干净地卸载应用，连同它留下的文件。").foregroundStyle(.secondary)
+            Text("macOS 应用与关联文件管理").foregroundStyle(Theme.inkSecondary)
             if !Self.version.isEmpty {
                 Text("版本 \(Self.version)").font(.caption).foregroundStyle(Theme.inkTertiary).padding(.top, 2)
             }
-            Button("好") { store.showAbout = false }
-                .keyboardShortcut(.defaultAction).controlSize(.large).padding(.top, 14)
-        }.padding(.horizontal, 40).padding(.vertical, 28).frame(width: 380)
+            Button("关闭") { store.showAbout = false }
+                .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                .keyboardShortcut(.defaultAction).padding(.top, 14)
+        }
+        .padding(.horizontal, 40).padding(.vertical, 28).frame(width: 380)
+        .background(Theme.canvas)
     }
 }
 
@@ -4821,13 +4944,9 @@ struct AppInfoView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 14) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: app.path.path))
-                    .resizable().frame(width: 56, height: 56)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(app.name).font(.title2.bold())
-                    Text(app.bundleID).foregroundStyle(.secondary).textSelection(.enabled)
-                }
+            InspectorHeading(title: app.name, subtitle: app.bundleID) {
+                Image(nsImage: WorkspaceIcons.file(app.path))
+                    .resizable().frame(width: 56, height: 56).accessibilityHidden(true)
             }
             TabView {
                 generalInformation.tabItem { Text("通用") }
@@ -4836,11 +4955,14 @@ struct AppInfoView: View {
             HStack {
                 Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([app.path]) }
                 Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
+                Button("完成") { dismiss() }
+                    .buttonStyle(WorkspaceButtonStyle(prominent: true)).keyboardShortcut(.defaultAction)
             }
         }
-        .padding(22)
+        .padding(Theme.inspectorPadding)
         .frame(width: 640, height: 550)
+        .background(Theme.canvas)
+        .foregroundStyle(Theme.inkPrimary)
         .task(id: app.id) {
             let url = app.path
             let installations = app.installations.map(\.path)
@@ -4910,6 +5032,7 @@ struct AppInfoView: View {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     var window: NSWindow!
     let store = AppStore()
+    var incomingAppDrag: (sequence: Int, files: [URL])?
     private var statusItem: NSStatusItem?
     private var helperPreference: AnyCancellable?
     private var trashNoticePreference: AnyCancellable?
@@ -4922,18 +5045,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         store.preferences.appearance.apply()
-        NSApp.applicationIconImage = NSImage(contentsOfFile: Bundle.main.path(forResource: "AppIcon", ofType: "png") ?? "")
+        NSApp.applicationIconImage = cleroBrandIcon
         installMainMenu()
         let root = RootView().environmentObject(store)
         let host = NSHostingView(rootView: root)
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1152, height: 712),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 738),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         window.title = "Clero"
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.registerForDraggedTypes([.fileURL])
+        window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
+        window.contentMinSize = NSSize(width: 900, height: 580)
         window.center()
         window.contentView = host
         window.makeKeyAndOrderFront(nil)

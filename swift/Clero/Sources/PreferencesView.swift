@@ -48,17 +48,21 @@ struct PreferencesView: View {
     var body: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("设置").font(.system(size: 15, weight: .semibold))
-                    .padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 10)
+                Label("设置", systemImage: "gearshape")
+                    .font(.system(size: 18, weight: .semibold)).foregroundStyle(Theme.inkPrimary)
+                    .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 12)
+                    .accessibilityAddTraits(.isHeader)
                 ForEach(PreferencesSection.allCases, id: \.self) { section in
                     SidebarItem(title: section.title, symbol: section.symbol,
-                                selected: store.preferencesSection == section) { store.preferencesSection = section }
+                                selected: store.preferencesSection == section) {
+                        store.preferencesSection = section
+                    }
                 }
                 Spacer()
             }
-            .padding(10)
-            .frame(width: 188)
-            .background(Theme.canvas)
+            .padding(12)
+            .frame(width: Theme.navigationWidth)
+            .background(Theme.navigation)
             Divider()
             VStack(spacing: 0) {
                 Group {
@@ -73,16 +77,16 @@ struct PreferencesView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                Divider()
-                HStack {
+                WorkspaceFooter {
                     Spacer()
                     Button("完成") { store.showPreferences = false }
+                        .buttonStyle(WorkspaceButtonStyle(prominent: true))
                         .keyboardShortcut(.defaultAction)
                 }
-                .padding(.horizontal, 20).padding(.vertical, 12)
             }
-            .background(Theme.surface)
+            .background(Theme.canvas)
         }
+        .foregroundStyle(Theme.inkPrimary)
         .frame(width: 780, height: 520)
         .alert("重置应用程序设置？", isPresented: $showReset) {
             Button("重置设置", role: .destructive) {
@@ -100,10 +104,10 @@ struct PreferencesView: View {
     private func page<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text(title).font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Text(title).font(Theme.pageTitle).accessibilityAddTraits(.isHeader)
                 content()
             }
-            .padding(20).frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Theme.inspectorPadding).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -111,12 +115,12 @@ struct PreferencesView: View {
     private func listPage<Content: View>(_ title: String, _ detail: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Text(title).font(Theme.pageTitle).accessibilityAddTraits(.isHeader)
                 Text(detail).font(.callout).foregroundStyle(.secondary)
             }
             content()
         }
-        .padding(20)
+        .padding(Theme.inspectorPadding)
     }
 
     private var general: some View {

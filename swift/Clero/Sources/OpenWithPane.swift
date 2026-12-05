@@ -41,41 +41,45 @@ struct OpenWithPane: View {
         }
     }
 
-    private var selected: DefaultRecord? { records.first { $0.id == typeSelection } }
-
     var body: some View {
-        HSplitView {
+        let records = self.records
+        let selected = records.first { $0.id == typeSelection }
+        WorkspaceSplit {
             VStack(spacing: 0) {
-                HStack {
-                    Text("\(records.count) 种文件类型").foregroundStyle(.secondary)
-                    Spacer()
-                    Picker("排序", selection: $order) {
-                        ForEach(Order.allCases) { Text($0.rawValue).tag($0) }
-                    }.fixedSize()
+                PaneBar(title: "文件类型", count: records.count.formatted()) {
+                    Menu {
+                        Picker("排序", selection: $order) {
+                            ForEach(Order.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                    } label: { Image(systemName: "arrow.up.arrow.down") }
+                    .menuStyle(.borderlessButton).controlSize(.small)
+                    .accessibilityLabel("文件类型排序").help(order.rawValue)
                 }
-                .font(.caption)
-                .padding(.horizontal, 14)
-                .controlSize(.small).frame(height: 36)
-                Divider()
-                List(selection: Binding(
-                    get: { typeSelection },
-                    set: { id in
-                        typeSelection = id
-                        applicationSelection = selected?.current?.url
-                    }
-                )) {
-                    ForEach(records) { record in
-                        typeRow(record)
-                            .tag(record.id)
-                            .pillRow(selected: typeSelection == record.id)
-                    }
-                }.listStyle(.inset).scrollContentBackground(.hidden).background(Theme.surface)
+                WorkspaceRule()
+                InventoryScroll(selection: typeSelection) {
+                    List(selection: Binding(
+                        get: { typeSelection },
+                        set: { id in
+                            typeSelection = id
+                            applicationSelection = records.first { $0.id == id }?.current?.url
+                        }
+                    )) {
+                        ForEach(records) { record in
+                            typeRow(record)
+                                .tag(record.id)
+                                .inventoryRow(selected: typeSelection == record.id)
+                        }
+                    }.listStyle(.inset).scrollContentBackground(.hidden).background(Theme.surface)
+                }
                 if records.isEmpty {
                     Text(store.scanning ? "正在读取文件类型…" : "未找到匹配的文件类型")
-                        .foregroundStyle(.secondary).padding(12)
+                        .foregroundStyle(Theme.inkTertiary).padding(12)
                 }
-            }.frame(minWidth: 300)
-            Group {
+            }
+        } inspector: {
+            VStack(spacing: 0) {
+                PaneBar(title: "默认应用程序") {}
+                WorkspaceRule()
                 if let record = selected {
                     applicationList(record)
                         .id(record.id)
@@ -83,8 +87,10 @@ struct OpenWithPane: View {
                     EmptyState(symbol: "doc.badge.gearshape", title: "选择一种文件类型",
                                message: "可以打开它的应用程序会显示在这里。")
                 }
-            }.frame(minWidth: 300)
+            }
         }
+        .onAppear { updateSelection(records) }
+        .onChange(of: records.map(\.id)) { _ in updateSelection(records) }
         .onChange(of: selected?.current?.id) { applicationSelection = $0 }
         .alert("无法更改默认应用程序", isPresented: Binding(
             get: { store.defaultApplicationError != nil },
@@ -96,10 +102,16 @@ struct OpenWithPane: View {
         }
     }
 
+    private func updateSelection(_ records: [DefaultRecord]) {
+        if !records.contains(where: { $0.id == typeSelection }) {
+            typeSelection = records.first?.id
+            applicationSelection = records.first?.current?.id
+        }
+    }
+
     private func typeRow(_ record: DefaultRecord) -> some View {
         HStack(spacing: 10) {
-            Image(nsImage: NSWorkspace.shared.icon(for: record.type))
-                .resizable().frame(width: 28, height: 28)
+            InspectorGlyph(symbol: typeSymbol(record), size: 28)
             VStack(alignment: .leading, spacing: 2) {
                 Text(record.extensionLabel).lineLimit(1).help(record.extensionLabel)
                 Text(record.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -118,15 +130,15 @@ struct OpenWithPane: View {
 
     private func applicationList(_ record: DefaultRecord) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(record.name).font(.title3.weight(.semibold))
-                Text(record.extensionLabel).foregroundStyle(.secondary)
-            }.padding(16)
-            Divider()
+            InspectorHeading(title: record.name, subtitle: record.extensionLabel) {
+                InspectorGlyph(symbol: typeSymbol(record), size: 48)
+            }
+            .padding(.horizontal, Theme.inspectorPadding).padding(.vertical, 18)
+            WorkspaceRule()
             List(selection: $applicationSelection) {
                 ForEach(record.apps) { app in
                     HStack(spacing: 10) {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
+                        Image(nsImage: WorkspaceIcons.file(app.url))
                             .resizable().frame(width: 28, height: 28)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(app.name)
@@ -139,7 +151,7 @@ struct OpenWithPane: View {
                         }
                     }
                     .tag(app.id)
-                    .pillRow(selected: applicationSelection == app.id)
+                    .inventoryRow(selected: applicationSelection == app.id)
                     .padding(.vertical, 5)
                     .contextMenu {
                         Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([app.url]) }
@@ -161,9 +173,8 @@ struct OpenWithPane: View {
                         store.changeDefaultApplication(for: record.id, to: app.url)
                     })
                 }
-            }.listStyle(.inset).scrollContentBackground(.hidden).background(Theme.surface)
-            Divider()
-            HStack {
+            }.listStyle(.inset).scrollContentBackground(.hidden)
+            WorkspaceFooter {
                 if store.defaultApplicationChanging {
                     ProgressView().controlSize(.small)
                 }
@@ -173,10 +184,24 @@ struct OpenWithPane: View {
                         store.changeDefaultApplication(for: record.id, to: url)
                     }
                 }
+                .buttonStyle(WorkspaceButtonStyle(prominent: true))
                 .disabled(store.scanning || store.defaultApplicationChanging
                           || applicationSelection == record.current?.url
                           || !record.apps.contains { $0.id == applicationSelection })
-            }.padding(12)
+            }
+        }
+    }
+
+    private func typeSymbol(_ record: DefaultRecord) -> String {
+        switch record.extensions.first?.lowercased() {
+        case "jpg", "jpeg", "png", "gif", "tif", "tiff", "heic", "avif", "webp", "svg": return "photo"
+        case "aac", "aiff", "aif", "flac", "m4a", "mp3", "wav": return "waveform"
+        case "avi", "m4v", "mov", "mp4", "mpeg", "webm": return "film"
+        case "bmp", "ico", "icns": return "photo.on.rectangle"
+        case "pdf", "rtf", "txt", "md", "doc", "docx": return "doc.text"
+        case "css", "htm", "html", "js", "json", "xml": return "chevron.left.forwardslash.chevron.right"
+        case "gz", "rar", "tar", "zip", "7z": return "archivebox"
+        default: return "doc"
         }
     }
 

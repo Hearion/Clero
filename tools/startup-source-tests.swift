@@ -3,13 +3,92 @@ import Foundation
 
 @main
 struct StartupSourceTests {
-    static func main() {
+    static func main() async {
         do {
             try run()
+            try await backgroundRead()
         } catch {
             fputs("FAIL: \(error.localizedDescription)\n", stderr)
             exit(EXIT_FAILURE)
         }
+    }
+
+    private static func backgroundRead() async throws {
+        let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let known = home.appendingPathComponent("Known.plist")
+        let discovered = home.appendingPathComponent("New.plist")
+        try writePlist(at: known, label: "org.clero.known", session: "Aqua")
+        try writePlist(at: discovered, label: "org.clero.new", session: "Aqua")
+        let dump = """
+        Records for UID -2 : SYSTEM
+            #1:
+                Name: Known
+                Type: legacy agent (0x10002)
+                Disposition: [enabled allowed visible notified] (11)
+                Identifier: org.clero.known
+                URL: \(known.absoluteString)
+        Records for UID \(getuid()): USER
+            #1:
+                Name: Known
+                Type: legacy agent (0x10002)
+                Disposition: [disabled, disallowed] (0)
+                Identifier: org.clero.known
+                URL: \(known.absoluteString)
+            #2:
+                Name: New
+                Type: legacy agent (0x10002)
+                Disposition: [enabled allowed visible notified] (11)
+                Identifier: org.clero.new
+                URL: \(discovered.absoluteString)
+        """
+        let command = home.appendingPathComponent("background-dump-fixture")
+        try Data("""
+        #!/bin/sh
+        /bin/sleep 7
+        /bin/cat <<'CLERO_FIXTURE'
+        \(dump)
+        CLERO_FIXTURE
+
+        """.utf8).write(to: command)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: command.path)
+        let records = try await BackgroundStartup.records(executable: command)
+        let localRecord = StartupRecord(name: "Known", identifier: "org.clero.known", path: known,
+                                        kind: .launchAgent, enabled: true, running: true, program: nil,
+                                        owner: nil, action: nil)
+        let catalog = StartupInventory(items: [localRecord])
+        let report = catalog.mergingBackgroundRecords(records)
+        guard case .completed(added: 1, updated: 1) = report.feedback else {
+            throw StartupError("Expected one added item and one updated item after delayed authorization")
+        }
+        try require(report.items.first { $0.path == known }?.backgroundPermission == .disallowed,
+                    "Current-user permission should supersede the shared record")
+        try require(report.items.first { $0.path == known }?.enabled == true,
+                    "Supplementary permissions should preserve the known launchd setting")
+        try require(report.items.first { $0.path == discovered }?.enabled == true,
+                    "Space-delimited flags should populate new background items")
+        guard case .completed(added: 0, updated: 0) = catalog.mergingBackgroundRecords([]).feedback else {
+            throw StartupError("An empty report should show a successful read with no changes")
+        }
+        print("PASS background read: delayed result, per-user permission, updated and empty reports")
+
+        let unexpected = Result { try BackgroundStartup.interpret(Data("authorization failed".utf8),
+                                                                  status: 0, message: "", uid: getuid()) }
+        if case .failure(let error) = unexpected {
+            try require(error.localizedDescription.contains("未获授权"), "Authorization denial needs an actionable message")
+        } else {
+            throw StartupError("Authorization errors must not be treated as empty successful reports")
+        }
+
+        try Data("#!/bin/sh\nexec /bin/sleep 30\n".utf8).write(to: command)
+        let read = Task { try await BackgroundStartup.records(executable: command) }
+        try await Task.sleep(for: .milliseconds(250))
+        let cancelledAt = ContinuousClock.now
+        read.cancel()
+        guard case .failure(let error) = await read.result, error is CancellationError else {
+            throw StartupError("Cancelling a background read must cancel the subprocess")
+        }
+        try require(cancelledAt.duration(to: .now) < .seconds(3), "Cancelling the read should return promptly")
+        print("PASS background read: rejected authorization and cancellation")
     }
 
     private static func run() throws {

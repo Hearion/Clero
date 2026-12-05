@@ -33,10 +33,9 @@ private struct TrashNoticeView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("\(store.trashOffers.count) 个应用已移到废纸篓", systemImage: "trash")
-                .font(.headline)
-            Text("这些应用仍有关联文件。")
-                .foregroundStyle(.secondary)
+            InspectorHeading(title: "\(store.trashOffers.count) 个应用已移到废纸篓", subtitle: "这些应用仍有关联文件。") {
+                InspectorGlyph(symbol: "trash", size: 36)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(store.trashOffers) { offer in
@@ -49,16 +48,18 @@ private struct TrashNoticeView: View {
                     }
                 }.padding(.trailing, 4)
             }
-            Divider()
+            WorkspaceRule()
             HStack {
                 Spacer()
                 Button("忽略") { store.dismissTrashOffers() }
                 Button("检查关联文件", action: review)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(WorkspaceButtonStyle(prominent: true))
                     .disabled(!store.canReviewTrashOffers)
             }
         }
         .padding(16)
         .frame(width: 370, height: 224)
+        .background(Theme.canvas)
+        .foregroundStyle(Theme.inkPrimary)
     }
 }

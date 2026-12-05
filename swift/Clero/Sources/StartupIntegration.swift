@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import ServiceManagement
@@ -14,11 +15,21 @@ enum StartupKind: String, CaseIterable, Identifiable {
 enum StartupAction {
     case agent(StartupAgent)
     case login(StartupLoginItem)
+    case daemon(StartupDaemon)
+    case assistant(RemovalTarget)
 
     var canToggle: Bool {
         switch self {
-        case .agent: return true
+        case .agent, .daemon, .assistant: return true
         case .login(let login): return login.registration.url != nil
+        }
+    }
+
+    var canRemove: Bool {
+        switch self {
+        case .agent(let agent): return agent.scope == .personal
+        case .login: return true
+        case .daemon, .assistant: return false
         }
     }
 }
@@ -33,6 +44,11 @@ enum StartupLabelConflict: Equatable {
         case .unverifiedSource: return "同标识符已加载，无法确认来源"
         }
     }
+}
+
+enum StartupBackgroundPermission {
+    case allowed
+    case disallowed
 }
 
 struct StartupRecord: Identifiable {
@@ -50,6 +66,7 @@ struct StartupRecord: Identifiable {
     var loaded: Bool? = nil
     var labelConflict: StartupLabelConflict? = nil
     var backgroundAuthorization: SMAppService.Status? = nil
+    var backgroundPermission: StartupBackgroundPermission? = nil
     var ownerTarget: RemovalTarget? = nil
     var size: Int64 = 0
 }
@@ -59,6 +76,25 @@ struct StartupError: LocalizedError {
     var errorDescription: String? { message }
 
     init(_ message: String) { self.message = message }
+}
+
+enum StartupBackgroundFeedback {
+    case completed(added: Int, updated: Int)
+    case cancelled
+    case failed(String)
+
+    var message: String {
+        switch self {
+        case .completed(0, 0):
+            return "读取完成，清单没有新增项目或状态。"
+        case let .completed(added, updated):
+            return "读取完成，补充 \(added) 个项目及 \(updated) 项状态。"
+        case .cancelled:
+            return "已取消读取后台项目。"
+        case .failed(let message):
+            return message
+        }
+    }
 }
 
 private struct LaunchJob: Decodable {
@@ -229,15 +265,29 @@ private enum Launchd {
 }
 
 struct StartupAgent {
+    enum Scope {
+        case personal
+        case shared
+
+        func directory(home: URL) -> URL {
+            switch self {
+            case .personal: return home.appendingPathComponent("Library/LaunchAgents")
+            case .shared: return URL(fileURLWithPath: "/Library/LaunchAgents", isDirectory: true)
+            }
+        }
+    }
+
     let label: String
     let domain: String
     let target: RemovalTarget
     let contents: Data
     let size: Int64
+    let scope: Scope
 
     private func verify(home: URL) throws -> LaunchJob {
         guard [Launchd.guiDomain, Launchd.userDomain].contains(domain), LaunchJob.validLabel(label),
-              target.url.deletingLastPathComponent().path == home.appendingPathComponent("Library/LaunchAgents").path,
+              target.url.deletingLastPathComponent().path == scope.directory(home: home).path,
+              !target.identity.isDirectory, target.url.pathExtension == "plist",
               target.isCurrent else {
             throw StartupError("启动项的位置已更改，请重新扫描。")
         }
@@ -302,6 +352,7 @@ struct StartupAgent {
     }
 
     func remove(home: URL) throws -> RemovalEntry {
+        guard scope == .personal else { throw StartupError("这个启动项由管理员安装。") }
         _ = try verify(home: home)
         let loaded = try loadedDomains(allowOtherPlist: true)
         var location: NSURL?
@@ -320,6 +371,135 @@ struct StartupAgent {
         return RemovalEntry(id: UUID(), session: UUID(), date: Date(), size: size,
             original: target, trashed: location.flatMap { RemovalTarget($0 as URL) }, restored: false)
     }
+}
+
+struct StartupDaemon {
+    private static let directory = "/Library/LaunchDaemons"
+    private let label: String
+    private let target: RemovalTarget
+    private let contents: Data
+    private let defaultEnabled: Bool
+
+    init?(label: String, target: RemovalTarget, contents: Data, defaultEnabled: Bool) {
+        let url = target.url
+        guard LaunchJob.validLabel(label), !label.hasPrefix("-"), !label.contains("\""),
+              url.deletingLastPathComponent().path == Self.directory, url.pathExtension == "plist",
+              url.lastPathComponent.rangeOfCharacter(from: .controlCharacters) == nil,
+              !target.identity.isDirectory,
+              ["/Library", Self.directory, url.path].allSatisfy(Self.rootOwned) else { return nil }
+        self.label = label
+        self.target = target
+        self.contents = contents
+        self.defaultEnabled = defaultEnabled
+    }
+
+    private static func rootOwned(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && info.st_uid == 0 && info.st_mode & 0o022 == 0 &&
+            info.st_mode & S_IFMT != S_IFLNK
+    }
+
+    func setEnabled(_ enabled: Bool) throws {
+        guard target.isCurrent, try Data(contentsOf: target.url) == contents else {
+            throw StartupError("启动项文件已修改，请重新扫描。")
+        }
+        let digest = SHA256.hash(data: contents).map { String(format: "%02x", $0) }.joined()
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", Self.authorization, "--", Self.transaction, "clero-startup", target.url.path, label,
+                             "\(target.identity.device):\(target.identity.inode)", digest,
+                             enabled ? "enable" : "disable", defaultEnabled ? "enable" : "disable"]
+        process.standardOutput = pipe
+        process.standardError = pipe
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
+        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw StartupError(output.isEmpty ? "无法修改系统启动项。" : output)
+        }
+    }
+
+    private static let authorization = """
+    on run argv
+        set commandLine to "/bin/sh -c"
+        repeat with argumentValue in argv
+            set commandLine to commandLine & " " & quoted form of (contents of argumentValue)
+        end repeat
+        try
+            do shell script commandLine with administrator privileges
+        on error errorText number errorNumber
+            if errorNumber is -128 then return "cancelled"
+            error errorText number errorNumber
+        end try
+    end run
+    """
+
+    // Validate again after the administrator prompt. Only this installed plist and system label
+    // can be passed to launchd. All changes and rollback share a single authorization.
+    private static let transaction = #"""
+    export LC_ALL=C
+    path=$1 label=$2 identity=$3 digest=$4 requested=$5 default=$6
+    service="system/$label"
+    fail() { printf '%s\n' "$*" >&2; exit 1; }
+    root_owned() {
+        [ ! -L "$1" ] || return 1
+        listing=$(/bin/ls -lde "$1") || return 1
+        case "$listing" in *'
+    '*) return 1 ;; esac
+        set -- $(/usr/bin/stat -f '%u %Lp' "$1")
+        [ "$#" -eq 2 ] && [ "$1" = 0 ] && [ "$((0$2 & 022))" -eq 0 ]
+    }
+    verify() {
+        [ -f "$path" ] && root_owned /Library && root_owned /Library/LaunchDaemons &&
+        root_owned "$path" && [ "$(/usr/bin/stat -f '%d:%i' "$path")" = "$identity" ] &&
+        /usr/bin/shasum -a 256 < "$path" | /usr/bin/awk -v expected="$digest" '$1 == expected { ok = 1 } END { exit !ok }'
+    }
+    probe() {
+        if result=$(/bin/launchctl print "$service" 2>&1); then
+            source=$(printf '%s\n' "$result" | /usr/bin/awk '/^\tpath = / { print substr($0, 9); exit }')
+            [ "$source" = "$path" ] || fail "同标识符已加载，无法确认来源。"
+            loaded=yes
+        else
+            [ "$?" -eq 113 ] || fail "$result"
+            loaded=no
+        fi
+    }
+    case "$path" in /Library/LaunchDaemons/*/*.plist) exit 1 ;; /Library/LaunchDaemons/*.plist) ;; *) exit 1 ;; esac
+    verify || fail "启动项文件已修改或权限不符合要求，请重新扫描。"
+    probe
+    was_loaded=$loaded
+    overrides=$(/bin/launchctl print-disabled system) || fail "无法读取系统启动项状态。"
+    state=$(printf '%s\n' "$overrides" | CLERO_LABEL="$label" /usr/bin/awk -F ' => ' '
+        { sub(/^[[:space:]]+/, "", $1) }
+        $1 == "\"" ENVIRON["CLERO_LABEL"] "\"" { sub(/[,[:space:]]+$/, "", $2); print $2; exit }
+    ')
+    case "$state" in
+        enabled|false) previous=enable ;;
+        disabled|true) previous=disable ;;
+        "") previous=$default ;;
+        *) fail "无法确认系统启动项状态。" ;;
+    esac
+
+    /bin/launchctl "$requested" "$service" || exit 1
+    if [ "$requested" = enable ] && [ "$was_loaded" = no ]; then
+        if ! verify; then
+            /bin/launchctl "$previous" "$service"
+            fail "启动项文件已修改，请重新扫描。"
+        fi
+        if result=$(/bin/launchctl bootstrap system "$path" 2>&1); then exit 0; fi
+    elif [ "$requested" = disable ] && [ "$was_loaded" = yes ]; then
+        if result=$(/bin/launchctl bootout system "$path" 2>&1); then exit 0; fi
+    else
+        exit 0
+    fi
+    if ! /bin/launchctl "$previous" "$service"; then
+        fail "$result" "恢复先前的启用状态失败。"
+    fi
+    fail "$result"
+    """#
 }
 
 struct StartupInventory {
@@ -353,10 +533,20 @@ struct StartupInventory {
                 let status = runtime.jobStatus(job, kind: kind, path: url)
                 let states = overridesByDomain[status.domain]
                 let enabled = status.labelConflict == nil ? states.map { $0[job.label] ?? !(job.disabled ?? false) } : nil
-                let target = personal && states != nil && status.labelConflict != .unverifiedSource ? RemovalTarget(url) : nil
-                let action = target.map {
-                    StartupAction.agent(StartupAgent(label: job.label, domain: status.domain, target: $0, contents: data,
-                        size: Int64(values.totalFileAllocatedSize ?? 0)))
+                let action: StartupAction?
+                if states != nil, let target = RemovalTarget(url),
+                   status.labelConflict == nil ||
+                   (personal && status.labelConflict != .unverifiedSource) {
+                    if kind == .launchAgent {
+                        action = .agent(StartupAgent(label: job.label, domain: status.domain, target: target,
+                            contents: data, size: Int64(values.totalFileAllocatedSize ?? 0),
+                            scope: personal ? .personal : .shared))
+                    } else {
+                        action = StartupDaemon(label: job.label, target: target, contents: data,
+                                               defaultEnabled: !(job.disabled ?? false)).map(StartupAction.daemon)
+                    }
+                } else {
+                    action = nil
                 }
                 let namedApplication = (job.programArguments ?? []).compactMap(application(containing:)).last
                 let owner = namedApplication ?? job.executable().flatMap(application(containing:))
@@ -380,27 +570,31 @@ struct StartupInventory {
         return inventory
     }
 
-    func includingBackgroundDiagnostics() async -> Self {
-        var inventory = self
-        do {
-            let records = try await BackgroundStartup.records()
-            let reported = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            var known = Set(inventory.items.map(\.id))
-            for index in inventory.items.indices
-                where inventory.items[index].enabled == nil && inventory.items[index].labelConflict == nil {
-                inventory.items[index].enabled = reported[inventory.items[index].id]?.enabled
+    func includingBackgroundDiagnostics() async throws -> (items: [StartupRecord], feedback: StartupBackgroundFeedback) {
+        let records = try await BackgroundStartup.records()
+        return mergingBackgroundRecords(records)
+    }
+
+    func mergingBackgroundRecords(_ records: [StartupRecord]) -> (items: [StartupRecord], feedback: StartupBackgroundFeedback) {
+        var items = self.items
+        var reported = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var updated = 0
+        for index in items.indices {
+            guard let record = reported.removeValue(forKey: items[index].id),
+                  items[index].identifier == record.identifier, items[index].labelConflict == nil else { continue }
+            let previousEnabled = items[index].enabled
+            items[index].enabled = previousEnabled ?? record.enabled
+            if items[index].backgroundAuthorization != .enabled, items[index].backgroundAuthorization != .requiresApproval {
+                items[index].backgroundPermission = record.backgroundPermission
             }
-            for record in records where known.insert(record.id).inserted {
-                try Task.checkCancellation()
-                inventory.items.append(Self.measure(record))
+            if items[index].enabled != previousEnabled || items[index].backgroundPermission != nil {
+                updated += 1
             }
-            inventory.items.sort(by: Self.namePrecedes)
-        } catch is CancellationError {
-            return self
-        } catch {
-            inventory.notes.append(error.localizedDescription)
         }
-        return inventory
+        let added = reported.values.map(Self.measure)
+        items.append(contentsOf: added)
+        items.sort(by: Self.namePrecedes)
+        return (items, .completed(added: added.count, updated: updated))
     }
 
     private static func measure(_ item: StartupRecord) -> StartupRecord {
@@ -452,7 +646,8 @@ struct StartupInventory {
         var items: [StartupRecord] = []
         if let assistant, let item = embeddedLoginItem(assistant, owner: "Clero",
                                                        authorization: BackgroundAssistantService.status,
-                                                       enabled: enabled, runtime: &runtime) {
+                                                       enabled: enabled, runtime: &runtime,
+                                                       action: RemovalTarget(assistant).map(StartupAction.assistant)) {
             items.append(item)
         }
         for app in apps where !app.isSystem {
@@ -498,16 +693,16 @@ struct StartupInventory {
     private static func embeddedLoginItem(_ url: URL, owner: String, name: String? = nil,
                                           ownerTarget: RemovalTarget? = nil, hostCopies: [AppBundleCopy] = [],
                                           authorization: SMAppService.Status?, enabled: [String: Bool]?,
-                                          runtime: inout StartupRuntimeProbe) -> StartupRecord? {
+                                          runtime: inout StartupRuntimeProbe, action: StartupAction? = nil) -> StartupRecord? {
         guard FileIdentity(url)?.isDirectory == true, let bundle = Bundle(url: url),
               let id = bundle.bundleIdentifier, LaunchJob.validLabel(id) else { return nil }
         let executable = bundle.executableURL
         let status = runtime.status(Launchd.guiDomain, id, path: url, executable: executable,
                                     owner: ownerTarget, hostCopies: hostCopies)
-        let isEnabled = authorization.map { $0 == .enabled } ?? enabled?[id] ?? status.loaded
+        let isEnabled = authorization.map { $0 == .enabled || $0 == .requiresApproval } ?? enabled?[id] ?? status.loaded
         return StartupRecord(name: name ?? FileManager.default.displayName(atPath: url.path), identifier: id, path: url,
             kind: .appLogin, enabled: isEnabled,
-            running: status.running, program: executable?.path, owner: owner, action: nil,
+            running: status.running, program: executable?.path, owner: owner, action: action,
             loaded: status.loaded, backgroundAuthorization: authorization, ownerTarget: ownerTarget)
     }
 }
@@ -566,58 +761,74 @@ private struct StartupRuntimeProbe {
     }
 }
 
-private enum BackgroundStartup {
-    static func records() async throws -> [StartupRecord] {
+enum BackgroundStartup {
+    static func records(executable: URL = URL(fileURLWithPath: "/usr/bin/sfltool")) async throws -> [StartupRecord] {
         try Task.checkCancellation()
         let fileManager = FileManager.default
         let scratch = fileManager.temporaryDirectory.appendingPathComponent("clero-startup-" + UUID().uuidString)
-        try fileManager.createDirectory(at: scratch, withIntermediateDirectories: false)
+        try fileManager.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fileManager.removeItem(at: scratch) }
-        let path = scratch.appendingPathComponent("background-items.txt")
-        guard fileManager.createFile(atPath: path.path, contents: nil) else {
-            throw StartupError("无法读取 macOS 后台项目。")
-        }
-        let output = try FileHandle(forWritingTo: path)
+        let outputURL = scratch.appendingPathComponent("output")
+        let errorURL = scratch.appendingPathComponent("error")
+        try Data().write(to: outputURL)
+        try Data().write(to: errorURL)
+        let output = try FileHandle(forWritingTo: outputURL)
         defer { try? output.close() }
+        let errors = try FileHandle(forWritingTo: errorURL)
+        defer { try? errors.close() }
         let process = Process()
-        let done = DispatchSemaphore(value: 0)
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sfltool")
+        process.executableURL = executable
         process.arguments = ["dumpbtm"]
         process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
+        process.standardError = errors
         process.standardInput = FileHandle.nullDevice
-        process.terminationHandler = { _ in done.signal() }
-        return try await withTaskCancellationHandler {
-            try run(process, completion: done, output: path)
+
+        // sfltool can wait for an interactive system authorization before producing output.
+        let status: Int32 = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                do {
+                    try Task.checkCancellation()
+                    process.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
+                    try process.run()
+                    if Task.isCancelled { stop(process) }
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         } onCancel: {
             stop(process)
         }
+        try Task.checkCancellation()
+        let limit = 8 * 1024 * 1024
+        let data = try read(outputURL, limit: limit + 1)
+        guard data.count <= limit else { throw StartupError("后台项目清单太大，无法完整读取。") }
+        let message = String(decoding: try read(errorURL, limit: 4096), as: UTF8.self)
+        return try interpret(data, status: status, message: message, uid: getuid())
     }
 
     private static func stop(_ process: Process) {
         if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
     }
 
-    private static func run(_ process: Process, completion: DispatchSemaphore, output: URL) throws -> [StartupRecord] {
-        try Task.checkCancellation()
-        try process.run()
-        defer {
-            if process.isRunning {
-                stop(process)
-                process.waitUntilExit()
-            }
-        }
-        try Task.checkCancellation()
-        if completion.wait(timeout: .now() + .seconds(6)) == .timedOut {
-            try Task.checkCancellation()
-            throw StartupError("macOS 后台项目清单暂不可用。")
-        }
-        try Task.checkCancellation()
-        guard process.terminationStatus == 0 else { throw StartupError("无法读取 macOS 后台项目。") }
-        let input = try FileHandle(forReadingFrom: output)
+    private static func read(_ url: URL, limit: Int) throws -> Data {
+        let input = try FileHandle(forReadingFrom: url)
         defer { try? input.close() }
-        let data = try input.read(upToCount: 8 * 1024 * 1024) ?? Data()
-        return parse(String(decoding: data, as: UTF8.self), uid: getuid())
+        return try input.read(upToCount: limit) ?? Data()
+    }
+
+    static func interpret(_ data: Data, status: Int32, message: String, uid: uid_t) throws -> [StartupRecord] {
+        let text = String(decoding: data, as: UTF8.self)
+        let lines = text.components(separatedBy: .newlines)
+        let hasReport = lines.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("Records for UID ") }
+        guard status == 0, hasReport else {
+            let diagnostic = (message + "\n" + text.prefix(4096)).lowercased()
+            if ["authorization failed", "error obtaining right", "permission denied", "not permitted"]
+                .contains(where: diagnostic.contains) {
+                throw StartupError("读取未获授权，可重试或直接打开登录项设置。")
+            }
+            throw StartupError(status == 0 ? "macOS 没有返回可识别的后台项目清单。" : "macOS 无法读取后台项目，可重试。")
+        }
+        return parse(lines, uid: uid)
     }
 
     private struct Record {
@@ -628,7 +839,7 @@ private enum BackgroundStartup {
         var parent: String { values["Parent Identifier", default: ""] }
 
         func file(relativeTo base: URL? = nil) -> URL? {
-            guard let url = values["URL"], !url.isEmpty else { return nil }
+            guard let url = values["URL"], !url.isEmpty, url != "(null)" else { return nil }
             if url.hasPrefix("/") { return URL(fileURLWithPath: url) }
             if url.hasPrefix("file://") { return URL(string: url) }
             if let base, !url.contains("://") {
@@ -638,16 +849,16 @@ private enum BackgroundStartup {
         }
     }
 
-    private static func parse(_ text: String, uid: uid_t) -> [StartupRecord] {
+    private static func parse(_ lines: [String], uid: uid_t) -> [StartupRecord] {
         var owner: Int?
         var current = Record(uid: nil)
         var records: [Record] = []
-        for raw in text.components(separatedBy: .newlines) {
+        for raw in lines {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("Records for UID ") {
                 records.append(current)
                 let value = line.dropFirst("Records for UID ".count)
-                owner = value.split(separator: " ").first.flatMap { Int($0) }
+                owner = Int(value.prefix { !$0.isWhitespace && $0 != ":" })
                 current = Record(uid: owner)
             } else if line.hasPrefix("#"), line.hasSuffix(":") {
                 records.append(current)
@@ -657,13 +868,15 @@ private enum BackgroundStartup {
             }
         }
         records.append(current)
-        let visible = records.filter {
-            guard let owner = $0.uid else { return false }
-            return owner == -2 || owner == 0 || owner == Int(uid)
+        // The current user's record can override the registration shared with other users.
+        let visible: [Record] = (uid == 0 ? [0, -2] : [Int(uid), 0, -2]).flatMap { owner in
+            records.filter { $0.uid == owner }
         }
         var parents: [String: URL] = [:]
         for record in visible {
-            if !record.identifier.isEmpty, let path = record.file() { parents[record.identifier] = path }
+            if !record.identifier.isEmpty, parents[record.identifier] == nil, let path = record.file() {
+                parents[record.identifier] = path
+            }
         }
         return visible.compactMap { record in
             let kind: StartupKind
@@ -677,17 +890,20 @@ private enum BackgroundStartup {
             let parent = parents[record.parent]
             let url = record.file(relativeTo: parent)
             if let url, !FileManager.default.fileExists(atPath: url.path) { return nil }
-            let disposition = record.values["Disposition", default: ""].components(separatedBy: "]")[0]
-            let flags = disposition.trimmingCharacters(in: CharacterSet(charactersIn: "["))
-                .components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            let disposition = record.values["Disposition", default: ""].prefix { $0 != "]" }.drop(while: { $0 == "[" })
+            let flags = disposition.split { $0.isWhitespace || $0 == "," }
+            let permission: StartupBackgroundPermission?
+            if flags.contains("disallowed") { permission = .disallowed }
+            else if flags.contains("allowed") { permission = .allowed }
+            else { permission = nil }
             let enabled: Bool?
-            if flags.contains("disabled") || flags.contains("disallowed") { enabled = false }
-            else if flags.contains("enabled") && flags.contains("allowed") { enabled = true }
+            if flags.contains("disabled") || permission == .disallowed { enabled = false }
+            else if flags.contains("enabled") && permission == .allowed { enabled = true }
             else { enabled = nil }
             return StartupRecord(name: record.values["Name"] ?? record.identifier,
                 identifier: record.identifier, path: url, kind: kind, enabled: enabled,
                 running: nil, program: record.values["Executable Path"],
-                owner: parent?.deletingPathExtension().lastPathComponent, action: nil)
+                owner: parent?.deletingPathExtension().lastPathComponent, action: nil, backgroundPermission: permission)
         }
     }
 }

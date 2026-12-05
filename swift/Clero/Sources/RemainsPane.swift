@@ -276,40 +276,44 @@ struct RemainsPane: View {
     var body: some View {
         let sections = store.remainsSections
         let groups = sections.flatMap(\.groups)
-        HSplitView {
+        let inspected = groups.first(where: { $0.id == focusedGroup }) ?? groups.first
+        WorkspaceSplit {
             VStack(spacing: 0) {
-                PaneBar(title: "来源", count: groups.count.formatted()) {}
-                Divider()
-                List(selection: $focusedGroup) {
-                    ForEach(sections) { section in
-                        if let title = section.title {
-                            Section {
-                                if !collapsedSections.contains(section.id) {
-                                    ForEach(section.groups) { groupRow($0) }
+                PaneBar(title: "残留来源", count: groups.count.formatted()) { InventoryOptions(tab: .remains) }
+                WorkspaceRule()
+                InventoryScroll(selection: focusedGroup) {
+                    List(selection: $focusedGroup) {
+                        ForEach(sections) { section in
+                            if let title = section.title {
+                                Section {
+                                    if !collapsedSections.contains(section.id) {
+                                        ForEach(section.groups) { groupRow($0) }
+                                    }
+                                } header: {
+                                    sectionHeader(title, id: section.id)
                                 }
-                            } header: {
-                                sectionHeader(title, id: section.id)
+                            } else {
+                                ForEach(section.groups) { groupRow($0) }
                             }
-                        } else {
-                            ForEach(section.groups) { groupRow($0) }
                         }
-                    }
-                }.listStyle(.inset).scrollContentBackground(.hidden).background(Theme.surface)
-            }.frame(minWidth: 330)
-
-            // Without a choice yet, the first source is shown rather than an empty half of the window.
-            if let group = groups.first(where: { $0.id == focusedGroup }) ?? groups.first {
-                groupDetails(group)
-            } else {
-                Group {
-                    if groups.isEmpty {
-                        EmptyState(symbol: "sparkles", title: "没有残留文件",
-                                   message: store.scanning ? "正在扫描…" : "已卸载的应用没有留下可清理的文件。")
-                    } else {
-                        EmptyState(symbol: "doc.on.doc", title: "选择一个来源", message: "它留下的文件会显示在这里。")
-                    }
-                }.frame(minWidth: 330)
+                    }.listStyle(.inset).scrollContentBackground(.hidden).background(Theme.surface)
+                }
             }
+        } inspector: {
+            VStack(spacing: 0) {
+                PaneBar(title: "残留详情") {}
+                WorkspaceRule()
+                if let group = inspected {
+                    groupDetails(group)
+                } else {
+                    EmptyState(symbol: "tray", title: store.scanning ? "正在扫描残留文件" : "没有匹配的残留文件",
+                               message: store.search.isEmpty ? "已卸载应用留下的文件会显示在这里。" : "换一个搜索词试试。")
+                }
+                BottomBar(tab: .remains, remainsGroup: inspected)
+            }
+        }
+        .onChange(of: groups.map(\.id)) { ids in
+            if !ids.contains(where: { $0 == focusedGroup }) { focusedGroup = ids.first }
         }
         .onAppear { if focusedGroup == nil { focusedGroup = groups.first?.id } }
     }
@@ -333,8 +337,12 @@ struct RemainsPane: View {
     }
 
     private func groupRow(_ group: RemainsGroup) -> some View {
-        HStack(spacing: 10) {
-            selectionButton(group.displayName, files: group.files)
+        let removable = group.files.filter(store.canRemoveRemains)
+        return HStack(spacing: 10) {
+            CheckBox(state: store.remainsSourceCheck(group, removable: removable),
+                     label: "选择整个来源 \(group.displayName)", enabled: !removable.isEmpty) {
+                store.toggleRemainsSource(group)
+            }
             SourceBadge(name: group.displayName)
             VStack(alignment: .leading, spacing: 3) {
                 Text(group.displayName).lineLimit(1)
@@ -351,7 +359,7 @@ struct RemainsPane: View {
         }
         .padding(.vertical, 4)
         .tag(group.id)
-        .pillRow(selected: focusedGroup == group.id)
+        .inventoryRow(selected: focusedGroup == group.id)
         .contextMenu {
             Button("将“\(group.displayName)”添加到排除列表") { store.excludeRemains(group) }
         }
@@ -364,16 +372,10 @@ struct RemainsPane: View {
         let counts = group.files.reduce(into: FileCounts()) { $0.add($1.counts) }
         return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                HStack(spacing: 14) {
+                InspectorHeading(title: group.displayName, subtitle: group.id) {
                     SourceBadge(name: group.displayName, side: 52)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(group.displayName).font(.system(size: 20, weight: .semibold)).lineLimit(2).textSelection(.enabled)
-                        Text(group.id).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Theme.inkTertiary)
-                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                    }
-                    Spacer(minLength: 0)
                 }
-                MetricsCard(metrics: [
+                InspectorMetrics(metrics: [
                     .init(value: humanSize(group.size), caption: "占用空间"),
                     .init(value: counts.total.formatted(), caption: "文件项目"),
                     .init(value: lastOpenedDescription(group.modified), caption: "最近修改"),
@@ -402,12 +404,14 @@ struct RemainsPane: View {
                                         fileRow(file)
                                     }
                                 }
-                            }.card(padding: 12)
+                            }.padding(.leading, 8)
                         }
                     }
                 }
-            }.padding(20)
-        }.frame(minWidth: 330)
+            }
+            .padding(Theme.inspectorPadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
         .id(group.id)
     }
 

@@ -8,19 +8,20 @@ struct ApplicationPermissionsSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: app.path.path))
-                    .resizable().frame(width: 44, height: 44)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(app.name).font(.title2.bold())
-                    Text("应用权限").foregroundStyle(.secondary)
+                InspectorHeading(title: app.name, subtitle: "应用权限") {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: app.path.path))
+                        .resizable().frame(width: 46, height: 46).accessibilityHidden(true)
                 }
-                Spacer()
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("关闭") { dismiss() }
+                    .buttonStyle(WorkspaceButtonStyle()).keyboardShortcut(.cancelAction)
             }
+            WorkspaceRule()
             ApplicationPermissionsPane(app: app)
         }
-        .padding(20)
+        .padding(Theme.inspectorPadding)
         .frame(width: 640, height: 460)
+        .background(Theme.canvas)
+        .foregroundStyle(Theme.inkPrimary)
     }
 }
 

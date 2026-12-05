@@ -3,37 +3,35 @@ import SwiftUI
 
 /// Shared surfaces, spacing and small building blocks, so every pane reads as one window.
 enum Theme {
-    /// Glacier teal: the one brand colour, shared by the icon, selection and primary controls.
-    static let accent = Color(nsColor: dynamic(light: 0x0A7A84, dark: 0x2AC4C2))
-    static let accentText = Color(nsColor: dynamic(light: 0x096E77, dark: 0x3CD4D0))
-    static let accentSoft = Color(nsColor: dynamic(light: 0xE3F3F4, dark: 0x1A363B))
-    static let accentSoftText = Color(nsColor: dynamic(light: 0x065C64, dark: 0x5DE5E1))
-    static let onAccent = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x072125))
-    /// Red is kept for actions that really remove something.
-    static let destructive = Color(nsColor: dynamic(light: 0xCC2D30, dark: 0xC83236))
-    static let destructiveText = Color(nsColor: dynamic(light: 0xC8282B, dark: 0xFF7577))
-    static let destructiveSoft = Color(nsColor: dynamic(light: 0xFCECEC, dark: 0x381D20))
-    static let caution = Color(nsColor: dynamic(light: 0xB45309, dark: 0xF5BA58))
-    static let cautionText = Color(nsColor: dynamic(light: 0x8A4304, dark: 0xF5BA58))
-    static let cautionSoft = Color(nsColor: dynamic(light: 0xFEF4E6, dark: 0x2F261A))
-    static let success = Color(nsColor: dynamic(light: 0x166E3E, dark: 0x4ADE80))
+    static let chrome = Color(nsColor: dynamic(light: 0xF0F4FB, dark: 0x151D30))
+    static let navigation = Color(nsColor: dynamic(light: 0xE7EEFC, dark: 0x192643))
+    static let canvas = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x202B41))
+    static let surface = Color(nsColor: dynamic(light: 0xF7F9FE, dark: 0x192337))
+    static let card = canvas
+    static let toolbar = canvas
+    static let detailWash = Color(nsColor: dynamic(light: 0xEBF2FF, dark: 0x2C3D60))
+    static let inset = Color(nsColor: dynamic(light: 0xEAF0FB, dark: 0x2B3852))
+    static let hairline = Color(nsColor: dynamic(light: 0xDBE3F2, dark: 0x384866))
+    static let controlBorder = Color(nsColor: dynamic(light: 0x7283A5, dark: 0x8299C3))
 
-    static let inkPrimary = Color(nsColor: dynamic(light: 0x14191F, dark: 0xF2F5F9))
-    static let inkSecondary = Color(nsColor: dynamic(light: 0x4E5968, dark: 0xA6B1C0))
-    /// Bundle identifiers, paths and dates: readable where the system tertiary colour is not.
-    static let inkTertiary = Color(nsColor: dynamic(light: 0x5E6A78, dark: 0x8E9BAA))
+    static let inkPrimary = Color(nsColor: dynamic(light: 0x182749, dark: 0xEFF4FF))
+    static let inkSecondary = Color(nsColor: dynamic(light: 0x41557C, dark: 0xBDCCEB))
+    static let inkTertiary = Color(nsColor: dynamic(light: 0x526589, dark: 0xA4B6DB))
+    static let accent = Color(nsColor: dynamic(light: 0x335ACE, dark: 0xA9C0FF))
+    static let accentText = Color(nsColor: dynamic(light: 0x254BAC, dark: 0xBED1FF))
+    static let accentSoft = Color(nsColor: dynamic(light: 0xE6EDFF, dark: 0x2C416B))
+    static let accentSoftText = Color(nsColor: dynamic(light: 0x234698, dark: 0xD8E4FF))
+    static let onAccent = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x162B59))
+    static let navigationSelection = Color(nsColor: dynamic(light: 0xD6E4FF, dark: 0x314B7A))
+    static let navigationMotion = Animation.timingCurve(0.22, 0.76, 0.26, 1, duration: 0.24)
 
-    /// The inspector half of the window, behind cards.
-    static let canvas = Color(nsColor: dynamic(light: 0xF5F7FA, dark: 0x16191E))
-    /// Lists and other large reading areas.
-    static let surface = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x1D2127))
-    /// Raised groups on the canvas.
-    static let card = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x232830))
-    static let toolbar = Color(nsColor: dynamic(light: 0xF8FAFC, dark: 0x1A1E24))
-    /// Search fields, group headers and skeleton bars.
-    static let inset = Color(nsColor: dynamic(light: 0xEEF2F6, dark: 0x171A20))
-    static let hairline = Color(nsColor: dynamic(light: 0x14191F, dark: 0xFFFFFF, alpha: 0.09))
-    static let controlBorder = Color(nsColor: dynamic(light: 0x14191F, dark: 0xFFFFFF, alpha: 0.18))
+    static let destructive = Color(nsColor: dynamic(light: 0xA53637, dark: 0xAB3D3E))
+    static let destructiveText = Color(nsColor: dynamic(light: 0x9E2F31, dark: 0xF4A5A4))
+    static let destructiveSoft = Color(nsColor: dynamic(light: 0xFAEAE9, dark: 0x412827))
+    static let caution = Color(nsColor: dynamic(light: 0x835515, dark: 0xEBC079))
+    static let cautionText = Color(nsColor: dynamic(light: 0x765013, dark: 0xF1CA8B))
+    static let cautionSoft = Color(nsColor: dynamic(light: 0xFBF1DF, dark: 0x382D21))
+    static let success = Color(nsColor: dynamic(light: 0x27604B, dark: 0x9AD7BB))
 
     /// What an app's space is made of, in the order the bar draws it.
     enum Storage: CaseIterable {
@@ -51,11 +49,11 @@ enum Theme {
 
         var color: Color {
             switch self {
-            case .bundle: return Theme.accent
-            case .copies: return Color(nsColor: Theme.dynamic(light: 0x3B82F6, dark: 0x60A5FA))
-            case .support: return Color(nsColor: Theme.dynamic(light: 0x6366F1, dark: 0x818CF8))
-            case .caches: return Color(nsColor: Theme.dynamic(light: 0xD97706, dark: 0xFBBF24))
-            case .other: return Color(nsColor: Theme.dynamic(light: 0x64748B, dark: 0x94A3B8))
+            case .bundle: return Color(nsColor: Theme.dynamic(light: 0x426CE2, dark: 0x88A8FF))
+            case .copies: return Color(nsColor: Theme.dynamic(light: 0x7866C7, dark: 0xB3A3F1))
+            case .support: return Color(nsColor: Theme.dynamic(light: 0x34889D, dark: 0x75CCDE))
+            case .caches: return Color(nsColor: Theme.dynamic(light: 0xB97A41, dark: 0xF2B981))
+            case .other: return Color(nsColor: Theme.dynamic(light: 0x7587AE, dark: 0xA6B8DB))
             }
         }
 
@@ -67,8 +65,14 @@ enum Theme {
         }
     }
 
-    static let radius: CGFloat = 10
-    static let gutter: CGFloat = 16
+    static let radius: CGFloat = 9
+    static let workspaceRadius: CGFloat = 13
+    static let gutter: CGFloat = 20
+    static let inspectorPadding: CGFloat = 24
+    static let navigationWidth: CGFloat = 178
+    static let detailTitle = Font.system(size: 26, weight: .semibold)
+    static let pageTitle = Font.system(size: 20, weight: .semibold)
+    static let sectionTitle = Font.system(size: 14, weight: .semibold)
 
     fileprivate static func dynamic(light: Int, dark: Int, alpha: CGFloat = 1) -> NSColor {
         NSColor(name: nil) { appearance in
@@ -80,27 +84,26 @@ enum Theme {
 }
 
 extension View {
-    /// A raised group with a hairline edge.
     func card(padding: CGFloat = 14) -> some View {
         self.padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).fill(Theme.card)
-                .shadow(color: .black.opacity(0.05), radius: 1, y: 1))
+            .background(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).fill(Theme.card))
             .overlay(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
     }
 }
 
-/// A titled card.
-struct SectionCard<Content: View>: View {
+struct InspectorSection<Content: View>: View {
     let title: String
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.inkSecondary)
+        VStack(alignment: .leading, spacing: 12) {
+            WorkspaceRule()
+            Text(title).font(Theme.sectionTitle).foregroundStyle(Theme.inkPrimary)
                 .accessibilityAddTraits(.isHeader)
-            VStack(alignment: .leading, spacing: 10) { content }.card()
+            VStack(alignment: .leading, spacing: 10) { content }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -120,7 +123,6 @@ struct InfoRow: View {
     }
 }
 
-/// A figure with a caption, for the summary strip of a detail view.
 struct StatTile: View {
     let value: String
     let caption: String
@@ -130,7 +132,9 @@ struct StatTile: View {
             Text(value).font(.system(size: 17, weight: .semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
             Text(caption).font(.caption).foregroundStyle(.secondary)
         }
-        .card(padding: 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Theme.inset, in: RoundedRectangle(cornerRadius: Theme.radius))
         .accessibilityElement(children: .combine)
     }
 }
@@ -167,9 +171,9 @@ struct EmptyState<Actions: View>: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            Image(systemName: symbol).font(.system(size: 40, weight: .light)).foregroundStyle(Theme.inkTertiary.opacity(0.7))
-                .accessibilityHidden(true)
-            Text(title).font(.headline)
+            InspectorGlyph(symbol: symbol, size: 54)
+                .padding(.bottom, 5)
+            Text(title).font(Theme.sectionTitle).multilineTextAlignment(.center)
             if let message {
                 Text(message).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     .frame(maxWidth: 320)
@@ -195,51 +199,45 @@ struct PaneBar<Trailing: View>: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Text(title).font(.system(size: 13, weight: .semibold))
+            Text(title).font(Theme.sectionTitle).lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
             if let count {
-                Text(count).font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(Theme.accentSoftText)
-                    .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background(Capsule().fill(Theme.accentSoft))
+                Text(count).font(.system(size: 11, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(Theme.inkSecondary)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Theme.inset, in: Capsule())
             }
             Spacer()
             trailing
         }
-        .padding(.horizontal, 14).frame(height: 38)
+        .padding(.horizontal, 15).frame(height: 45)
     }
 }
 
 /// A search field with a leading glyph and a clear button.
 struct SearchField: View {
     @Binding var text: String
+    let prompt: String
+    @FocusState private var focused: Bool
 
     var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-            TextField("搜索", text: $text).textFieldStyle(.plain)
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(Theme.inkTertiary).accessibilityHidden(true)
+            TextField(prompt, text: $text).textFieldStyle(.plain).focused($focused)
+                .accessibilityLabel(prompt)
             if !text.isEmpty {
-                Button { text = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                Button { text = ""; focused = true } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(Theme.inkTertiary)
                     .accessibilityLabel("清除搜索").help("清除搜索")
             }
         }
         .font(.system(size: 13))
-        .padding(.horizontal, 8).frame(height: 28)
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.inset))
-        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
+        .padding(.horizontal, 11).frame(height: 32)
+        .background(Theme.canvas, in: Capsule())
+        .overlay(Capsule()
+            .strokeBorder(focused ? Theme.accent : Theme.hairline, lineWidth: focused ? 1.5 : 1)
+            .allowsHitTesting(false))
     }
-}
-
-/// The translucent backing macOS gives a source list.
-struct SidebarMaterial: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .sidebar
-        view.blendingMode = .behindWindow
-        view.state = .followsWindowActiveState
-        return view
-    }
-
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }
 
 /// One destination in a sidebar.
@@ -248,27 +246,29 @@ struct SidebarItem: View {
     let symbol: String
     let selected: Bool
     var badge: Int = 0
+    var drawsSelection = true
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 9) {
-                Image(systemName: symbol).font(.system(size: 13, weight: .medium)).frame(width: 20)
-                    .foregroundStyle(selected ? Theme.accentSoftText : Theme.inkSecondary)
-                Text(title).font(.system(size: 13, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? Theme.accentSoftText : Theme.inkPrimary)
+                Image(systemName: symbol).font(.system(size: 14, weight: .medium)).frame(width: 19)
+                    .foregroundStyle(selected ? Theme.accentText : Theme.inkSecondary)
+                    .accessibilityHidden(true)
+                Text(title).font(.system(size: 13, weight: selected ? .semibold : .medium))
                 Spacer(minLength: 4)
                 if badge > 0 {
-                    Text(badge.formatted()).font(.caption2.weight(.semibold)).monospacedDigit()
-                        .foregroundStyle(selected ? Theme.accentSoftText : Theme.inkSecondary)
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    Text(badge.formatted()).font(.caption.monospacedDigit()).foregroundStyle(Theme.inkTertiary)
                 }
             }
-            .padding(.horizontal, 10).frame(height: 30)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(selected ? Theme.accentSoft : Color.primary.opacity(hovering ? 0.05 : 0)))
+            .foregroundStyle(selected ? Theme.accentSoftText : Theme.inkPrimary)
+            .padding(.horizontal, 10).frame(height: 34)
+            .background {
+                RoundedRectangle(cornerRadius: Theme.radius)
+                    .fill(selected && drawsSelection ? Theme.accentSoft
+                          : Theme.inkPrimary.opacity(hovering && !selected ? 0.055 : 0))
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -341,23 +341,22 @@ struct SidebarGroupLabel: View {
     let title: String
 
     var body: some View {
-        Text(title).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.inkTertiary)
-            .padding(.horizontal, 10).padding(.top, 12).padding(.bottom, 3)
+        Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.inkTertiary)
+            .padding(.horizontal, 10).padding(.top, 15).padding(.bottom, 3)
             .accessibilityAddTraits(.isHeader)
     }
 }
 
-/// The red button for moving things to the Trash.
+/// Used at the point where a user reviews or confirms a removal.
 struct DestructiveButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
-            .padding(.horizontal, 12).frame(height: 28)
-            .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(Theme.destructive.opacity(configuration.isPressed ? 0.8 : 1)))
-            .opacity(enabled ? 1 : 0.4)
+            .padding(.horizontal, 14).frame(height: 34)
+            .background(Theme.destructive.opacity(configuration.isPressed ? 0.8 : 1), in: Capsule())
+            .opacity(enabled ? 1 : 0.55)
             .contentShape(Rectangle())
     }
 }
@@ -398,8 +397,8 @@ struct SourceBadge: View {
     let name: String
     var side: CGFloat = 30
 
-    private static let tints: [(Int, Int)] = [(0x0A7A84, 0x2AC4C2), (0x3B82F6, 0x60A5FA), (0x6366F1, 0x818CF8),
-                                              (0xD97706, 0xFBBF24), (0x64748B, 0x94A3B8), (0x166E3E, 0x4ADE80)]
+    private static let tints: [(Int, Int)] = [(0x346C5B, 0xA0CCB6), (0x426979, 0xA2C9DB), (0x625777, 0xC7B5DD),
+                                              (0x795038, 0xDEC0A1), (0x54666A, 0xB1C6CA), (0x546B39, 0xB9D19A)]
 
     var body: some View {
         let words = name.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
@@ -413,13 +412,16 @@ struct SourceBadge: View {
     }
 }
 
-/// The three figures of a detail view in one card, with an optional breakdown of the space underneath.
-struct MetricsCard: View {
+struct InspectorMetrics: View {
     struct Metric: Identifiable {
         let value: String?
         let caption: String
         var id: String { caption }
     }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isActive
+    @State private var fillFraction = 1.0
 
     let metrics: [Metric]
     var breakdown: [(Theme.Storage, Int64)] = []
@@ -427,47 +429,82 @@ struct MetricsCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 0) {
+            HStack(alignment: .bottom, spacing: 16) {
                 ForEach(Array(metrics.enumerated()), id: \.element.id) { index, metric in
-                    if index > 0 { Theme.hairline.frame(width: 0.5, height: 34).padding(.trailing, 14) }
-                    VStack(alignment: .leading, spacing: 3) {
-                        if let value = metric.value {
-                            Text(value).font(.system(size: 18, weight: .semibold)).monospacedDigit()
-                                .foregroundStyle(Theme.inkPrimary).lineLimit(1).minimumScaleFactor(0.7)
-                        } else {
-                            Skeleton(width: 64, height: 12).frame(height: 22)
-                        }
-                        Text(metric.caption).font(.system(size: 11.5)).foregroundStyle(Theme.inkTertiary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityElement(children: .combine)
+                    metricLabel(metric, isStorage: index == 0)
+                    if index == 0 { Spacer(minLength: 0) }
                 }
             }
             if let pendingNote {
-                Capsule().fill(Color.primary.opacity(0.08)).frame(height: 6)
-                Text(pendingNote).font(.system(size: 11.5)).foregroundStyle(Theme.inkTertiary)
-            } else if breakdown.count > 1 {
-                let total = max(1, breakdown.reduce(0) { $0 + $1.1 })
-                GeometryReader { area in
-                    HStack(spacing: 2) {
-                        ForEach(breakdown, id: \.0) { part in
-                            part.0.color.frame(width: max(3, (area.size.width - CGFloat(breakdown.count - 1) * 2)
-                                                          * CGFloat(part.1) / CGFloat(total)))
+                Capsule().fill(Theme.inset).frame(height: 12)
+                Text(pendingNote).font(.caption).foregroundStyle(Theme.inkTertiary)
+            } else if !breakdown.isEmpty {
+                storageBar
+                    .task(id: isActive ? breakdown.map(\.1) : []) {
+                        guard isActive, !reduceMotion else {
+                            fillFraction = 1
+                            return
                         }
+                        fillFraction = 0.26
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeOut(duration: 0.28)) { fillFraction = 1 }
                     }
-                }
-                .frame(height: 6).clipShape(Capsule()).accessibilityHidden(true)
-                FlowRow(spacing: 12) {
+                FlowRow(spacing: 14) {
                     ForEach(breakdown, id: \.0) { part in
                         HStack(spacing: 5) {
-                            Circle().fill(part.0.color).frame(width: 6, height: 6).accessibilityHidden(true)
+                            RoundedRectangle(cornerRadius: 2).fill(part.0.color).frame(width: 8, height: 8)
+                                .accessibilityHidden(true)
                             Text(part.0.title).foregroundStyle(Theme.inkSecondary)
                             Text(humanSize(part.1)).fontWeight(.medium).monospacedDigit().foregroundStyle(Theme.inkPrimary)
-                        }.font(.system(size: 11.5)).fixedSize()
+                        }
+                        .font(.system(size: 11.5)).fixedSize()
+                        .accessibilityElement(children: .combine)
                     }
                 }
             }
-        }.card(padding: 14)
+        }
+        .padding(.vertical, 14)
+    }
+
+    private func metricLabel(_ metric: Metric, isStorage: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if isStorage {
+                Label(metric.caption, systemImage: "chart.bar.xaxis")
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.accentText)
+            } else {
+                Text(metric.caption).font(.system(size: 12)).foregroundStyle(Theme.inkTertiary)
+            }
+            if let value = metric.value {
+                Text(value).font(.system(size: isStorage ? 30 : 14, weight: isStorage ? .medium : .semibold))
+                    .tracking(isStorage ? -0.7 : 0).monospacedDigit()
+                    .foregroundStyle(Theme.inkPrimary).lineLimit(1).minimumScaleFactor(0.75)
+            } else {
+                Skeleton(width: isStorage ? 76 : 44, height: 8).frame(height: isStorage ? 36 : 17)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var storageBar: some View {
+        Canvas { context, size in
+            let total = max(1, breakdown.reduce(0.0) { $0 + Double($1.1) })
+            var offset: CGFloat = 0
+            for (index, part) in breakdown.enumerated() {
+                let width = size.width * CGFloat(Double(part.1) / total)
+                let gap = index == 0 ? 0 : min(2, width / 2)
+                let segment = CGRect(x: offset + gap, y: 0, width: width - gap, height: size.height)
+                context.fill(Path(segment), with: .color(part.0.color))
+                offset += width
+            }
+        }
+        .frame(height: 14)
+        .mask(alignment: .leading) {
+            Rectangle().scaleEffect(x: fillFraction, y: 1, anchor: .leading)
+        }
+        .background(Theme.inset, in: Capsule())
+        .clipShape(Capsule())
+        .accessibilityHidden(true)
     }
 }
 
@@ -509,7 +546,6 @@ private struct TableHighlightRemover: NSViewRepresentable {
             while let current = view {
                 if let table = current as? NSTableView {
                     table.selectionHighlightStyle = .none
-                    table.focusRingType = .none
                     return
                 }
                 view = current.superview
@@ -522,15 +558,12 @@ private struct TableHighlightRemover: NSViewRepresentable {
 }
 
 extension View {
-    /// The selection pill already shows where the keyboard is, so the system's blue ring is left out.
-    @ViewBuilder func noFocusRing() -> some View {
-        if #available(macOS 14, *) { focusEffectDisabled() } else { self }
-    }
-
-    /// A list row whose selection is a soft teal pill.
-    func pillRow(selected: Bool) -> some View {
+    func inventoryRow(selected: Bool) -> some View {
         background(TableHighlightRemover().frame(width: 0, height: 0))
-            .listRowBackground(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(selected ? Theme.accentSoft : Color.clear).padding(.horizontal, 6))
+            .listRowBackground(
+                RoundedRectangle(cornerRadius: Theme.radius)
+                    .fill(selected ? Theme.accentSoft : Color.clear)
+                    .padding(.horizontal, 7)
+            )
     }
 }

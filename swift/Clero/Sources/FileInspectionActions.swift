@@ -100,19 +100,15 @@ struct FileInspectionRow<AdditionalActions: View>: ViewModifier {
     let url: URL
     var allowsPreview = true
     var removal: Binding<Bool>? = nil
+    var handlesListKeys: Bool? = nil
     @ViewBuilder let additionalActions: () -> AdditionalActions
     @FocusState private var focused: Bool
+    @Environment(\.isEnabled) private var isActive
     @State private var showsPreview = false
 
     func body(content: Content) -> some View {
-        content
-            .contentShape(Rectangle())
-            .focusable()
-            .noFocusRing()
-            .focused($focused)
-            .simultaneousGesture(TapGesture().onEnded { focused = true })
+        keyboardFocus(content.contentShape(Rectangle()))
             .simultaneousGesture(TapGesture(count: 2).onEnded { FileInspectionActions.reveal(url) })
-            .background(FileInspectionKeys(focused: focused, handle: perform))
             .contextMenu {
                 Button("在访达中显示") { FileInspectionActions.reveal(url) }
                 Button("显示简介") { FileInspectionActions.showInfo(url) }
@@ -127,9 +123,25 @@ struct FileInspectionRow<AdditionalActions: View>: ViewModifier {
                 }
                 additionalActions()
             }
+            .onChange(of: isActive) { active in
+                if !active && focused { focused = false }
+                if !active && showsPreview { showsPreview = false }
+            }
             .popover(isPresented: $showsPreview) {
                 FileQuickLookView(url: url).frame(width: 430, height: 330)
             }
+    }
+
+    @ViewBuilder private func keyboardFocus(_ content: some View) -> some View {
+        if let handlesListKeys {
+            content.background(FileInspectionKeys(focused: isActive && handlesListKeys, handle: perform))
+        } else {
+            content
+                .focusable()
+                .focused($focused)
+                .simultaneousGesture(TapGesture().onEnded { focused = true })
+                .background(FileInspectionKeys(focused: isActive && focused, handle: perform))
+        }
     }
 
     private func perform(_ key: FileInspectionKey) -> Bool {

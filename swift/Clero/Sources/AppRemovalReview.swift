@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Darwin
 
 struct AppRemovalReview {
@@ -75,6 +76,22 @@ struct AppRemovalReview {
     }
 }
 
+@MainActor
+final class AppReviewPresentation: ObservableObject {
+    enum Phase: Equatable { case idle, targeting, preparing }
+
+    @Published private(set) var phase: Phase = .idle
+
+    func setTargeted(_ targeted: Bool) {
+        guard phase != .preparing else { return }
+        setPhase(targeted ? .targeting : .idle)
+    }
+
+    func setPhase(_ next: Phase) {
+        if phase != next { phase = next }
+    }
+}
+
 struct TrashReviewOffer: Identifiable {
     let input: AppRemovalReview.Input
     let name: String
@@ -86,7 +103,7 @@ struct TrashReviewOffer: Identifiable {
 
 @MainActor
 final class TrashFolderWatcher {
-    static let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
+    nonisolated static let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
 
     struct AccessReport {
         enum Home {
@@ -106,7 +123,7 @@ final class TrashFolderWatcher {
     private var seen: [Location: Set<RemovalTarget>] = [:]
     private var unavailable = false
 
-    static func contains(_ url: URL) -> Bool {
+    nonisolated static func contains(_ url: URL) -> Bool {
         let path = url.standardizedFileURL.path
         if path == folder.path || path.hasPrefix(folder.path + "/") { return true }
         guard url.pathComponents.contains(".Trashes"),
@@ -165,7 +182,7 @@ final class TrashFolderWatcher {
         unavailable = false
     }
 
-    private static func externalTrash(on volume: URL) -> URL {
+    private nonisolated static func externalTrash(on volume: URL) -> URL {
         volume.appendingPathComponent(".Trashes", isDirectory: true).appendingPathComponent(String(getuid()), isDirectory: true)
     }
 
@@ -231,11 +248,24 @@ final class TrashFolderWatcher {
 }
 
 extension AppDelegate: NSDraggingDestination {
-    private func files(in sender: NSDraggingInfo) -> [URL] {
+    private func appDragFiles(_ sender: NSDraggingInfo) -> [URL] {
+        let sequence = sender.draggingSequenceNumber
+        if let incomingAppDrag, incomingAppDrag.sequence == sequence { return incomingAppDrag.files }
         let classes: [AnyClass] = [NSURL.self]
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        return (sender.draggingPasteboard.readObjects(forClasses: classes, options: options) as? [URL] ?? [])
+        let files = (sender.draggingPasteboard.readObjects(forClasses: classes, options: options) as? [URL] ?? [])
             .filter { $0.pathExtension.lowercased() == "app" }
+        incomingAppDrag = (sequence, files)
+        return files
+    }
+
+    private func canReceive(_ sender: NSDraggingInfo) -> Bool {
+        sender.draggingSourceOperationMask.contains(.copy) && store.canAcceptDrop(appDragFiles(sender))
+    }
+
+    private func finishDrag() {
+        incomingAppDrag = nil
+        store.reviewPresentation.setTargeted(false)
     }
 
     func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
@@ -243,20 +273,21 @@ extension AppDelegate: NSDraggingDestination {
     }
 
     func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let accepts = sender.draggingSourceOperationMask.contains(.copy) && store.canAcceptDrop(files(in: sender))
-        store.draggingApps = accepts
+        let accepts = canReceive(sender)
+        store.reviewPresentation.setTargeted(accepts)
         return accepts ? .copy : []
     }
 
-    func draggingExited(_ sender: NSDraggingInfo?) { store.draggingApps = false }
-    func draggingEnded(_ sender: NSDraggingInfo) { store.draggingApps = false }
+    func draggingExited(_ sender: NSDraggingInfo?) { finishDrag() }
+    func draggingEnded(_ sender: NSDraggingInfo) { finishDrag() }
 
     func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        store.canAcceptDrop(files(in: sender))
+        canReceive(sender)
     }
 
     func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        store.draggingApps = false
-        return store.acceptDrop(files(in: sender))
+        defer { finishDrag() }
+        guard canReceive(sender) else { return false }
+        return store.acceptDrop(appDragFiles(sender))
     }
 }

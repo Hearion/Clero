@@ -115,49 +115,66 @@ struct ExtensionsPane: View {
 
     private static let preferencePaneAction = "在系统设置中管理"
     @EnvironmentObject private var store: AppStore
+    @Environment(\.isEnabled) private var isActive
+    @FocusState private var isInventoryFocused: Bool
     @State private var collapsed = Set<String>()
+    @State private var selectedID: ExtensionRecord.ID?
     @State private var managementFailure: ManagementFailure?
     @State private var openingManagement = false
 
     var body: some View {
-        let visible = store.visibleExtensions
-        let groups = Dictionary(grouping: visible, by: \.kind)
         let sections = store.extensionSections
-        HSplitView {
-            List {
-                categoryRow("全部类别", kind: nil, items: visible)
-                ForEach(ExtensionKind.allCases) { kind in
-                    categoryRow(kind.rawValue, kind: kind, items: groups[kind, default: []])
-                }
-            }
-            .listStyle(.inset).scrollContentBackground(.hidden).background(Theme.surface)
-            .frame(minWidth: 218, idealWidth: 238, maxWidth: 295)
+        let count = sections.reduce(0) { $0 + $1.items.count }
+        let visibleRows = sections.filter { $0.title.map(collapsed.contains) != true }.flatMap(\.items)
+        let visibleIDs = visibleRows.map(\.id)
+        WorkspaceSplit {
             VStack(spacing: 0) {
-                HStack {
-                    Text(store.extensionCategory?.rawValue ?? "全部类别").font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    Text("\(sections.reduce(0) { $0 + $1.items.count }) 个项目")
-                        .font(.caption).foregroundStyle(.secondary)
-                }.controlSize(.small).padding(.horizontal, 14).frame(height: 36)
-                Divider()
+                PaneBar(title: store.extensionCategory?.rawValue ?? "全部扩展", count: count.formatted()) {
+                    categoryMenu
+                    InventoryOptions(tab: .extensions)
+                }
+                WorkspaceRule()
                 if sections.isEmpty {
-                    EmptyState(symbol: "puzzlepiece.extension", title: "没有匹配的扩展")
+                    EmptyState(symbol: "puzzlepiece.extension", title: store.scanning ? "正在读取扩展…" : "没有匹配的扩展")
                 } else {
-                    List {
-                        ForEach(sections) { section in
-                            if let title = section.title {
-                                Section {
-                                    if !collapsed.contains(title) { ForEach(section.items) { extensionRow($0) } }
-                                } header: {
-                                    sectionHeader(title)
+                    InventoryScroll(selection: selectedID) {
+                        inventoryFocus(List(selection: $selectedID) {
+                            ForEach(sections) { section in
+                                if let title = section.title {
+                                    Section {
+                                        if !collapsed.contains(title) { ForEach(section.items) { extensionRow($0) } }
+                                    } header: {
+                                        sectionHeader(title)
+                                    }
+                                } else {
+                                    ForEach(section.items) { extensionRow($0) }
                                 }
-                            } else {
-                                ForEach(section.items) { extensionRow($0) }
                             }
                         }
-                    }.listStyle(.inset).scrollContentBackground(.hidden).background(Theme.surface)
+                        .listStyle(.inset).scrollContentBackground(.hidden))
+                        .background(FileInspectionKeys(focused: isActive && isInventoryFocused) { key in
+                            moveSelection(key, among: visibleIDs)
+                        })
+                    }
                 }
-            }.frame(minWidth: 360)
+            }
+        } inspector: {
+            VStack(spacing: 0) {
+                PaneBar(title: "扩展详情") {}
+                WorkspaceRule()
+                if let item = visibleRows.first(where: { $0.id == selectedID }) {
+                    extensionDetails(item).id(item.id)
+                } else {
+                    EmptyState(symbol: "puzzlepiece.extension", title: "选择一个扩展",
+                               message: "查看它的来源、状态和管理选项。")
+                }
+                BottomBar(tab: .extensions)
+            }
+        }
+        .onAppear { updateSelection(visibleIDs) }
+        .onChange(of: visibleIDs, perform: updateSelection)
+        .onChange(of: isActive) { active in
+            if !active { isInventoryFocused = false }
         }
         .alert(managementFailure?.title ?? "", isPresented: Binding(
             get: { managementFailure != nil }, set: { if !$0 { managementFailure = nil } }
@@ -168,41 +185,45 @@ struct ExtensionsPane: View {
         }
     }
 
-    private func categoryRow(_ title: String, kind: ExtensionKind?, items: [ExtensionRecord]) -> some View {
-        let active = store.extensionCategory == kind
-        let selected = items.filter { store.selectedExtensionIDs.contains($0.id) }.count
-        let newest = items.filter { store.newestExtensionIDs.contains($0.id) }.count
-        let size = items.reduce(0) { $0 + $1.size }
-        return HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Button {
-                store.extensionCategory = kind
-            } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.system(size: 13, weight: .semibold))
-                    HStack(spacing: 7) {
-                        Text(items.isEmpty ? "无项目" : "\(items.count) 个项目")
-                        if size > 0 { Text(humanSize(size)) }
-                    }.font(.caption).foregroundStyle(.secondary)
-                    if selected > 0 { Text("已选 \(selected)").font(.caption).foregroundStyle(.secondary) }
+    private var categoryMenu: some View {
+        let visible = store.visibleExtensions
+        let active = store.extensionCategory
+        let fresh = visible.filter { item in
+            (active == nil || active == item.kind) && store.newestExtensionIDs.contains(item.id)
+        }
+        return Menu {
+            Picker("扩展类别", selection: $store.extensionCategory) {
+                Text("全部类别（\(visible.count)）").tag(nil as ExtensionKind?)
+                ForEach(ExtensionKind.allCases) { kind in
+                    Text("\(kind.rawValue)（\(visible.filter { $0.kind == kind }.count)）").tag(Optional(kind))
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(title)
-            .accessibilityAddTraits(active ? [.isSelected] : [])
-            if newest > 0 {
-                Button("新增 \(newest)") { store.markExtensionsSeen(items) }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .help("将此分类的新增项目标为已查看")
-                    .accessibilityLabel("将\(title)的 \(newest) 个新增项目标为已查看")
+            if !fresh.isEmpty {
+                Divider()
+                Button("将此类别的 \(fresh.count) 个新增项目标记为已查看") { store.markExtensionsSeen(fresh) }
             }
-        }
-        .padding(.vertical, 7).padding(.horizontal, 8)
-        .background(alignment: .center) {
-            RoundedRectangle(cornerRadius: 6).fill(active ? Color.primary.opacity(0.10) : .clear)
-        }
+        } label: { Image(systemName: "line.3.horizontal.decrease") }
+        .menuStyle(.borderlessButton).controlSize(.small)
+        .accessibilityLabel("扩展类别").help(active?.rawValue ?? "全部类别")
+    }
+
+    private func updateSelection(_ ids: [ExtensionRecord.ID]) {
+        if !ids.contains(where: { $0 == selectedID }) { selectedID = ids.first }
+    }
+
+    @ViewBuilder private func inventoryFocus(_ list: some View) -> some View {
+        let list = list.focusable().focused($isInventoryFocused)
+        if #available(macOS 14.0, *) { list.focusEffectDisabled() }
+        else { list }
+    }
+
+    private func moveSelection(_ key: FileInspectionKey, among ids: [ExtensionRecord.ID]) -> Bool {
+        guard !ids.isEmpty, key == .moveUp || key == .moveDown else { return false }
+        let step = key == .moveUp ? -1 : 1
+        let current = ids.firstIndex { $0 == selectedID } ?? (step < 0 ? ids.count : -1)
+        let next = current + step
+        if ids.indices.contains(next) { selectedID = ids[next] }
+        return true
     }
 
     private func sectionHeader(_ title: String) -> some View {
@@ -226,60 +247,162 @@ struct ExtensionsPane: View {
         let selection = Binding(get: { store.selectedExtensionIDs.contains(item.id) },
                                 set: { store.setExtensionsChecked($0, items: [item]) })
         let removable = store.canRemoveExtension(item)
-        let isLegacySafari = item.browser?.isLegacySafariArchive == true
-        let showsSize = item.browser?.product != .safari || (isLegacySafari && item.size > 0)
         let title = store.extensionSort == .kind ? item.name : item.displayName
-        let subtitle = item.browser.map { browser in
-            if isLegacySafari { return "Safari · 旧版扩展" }
-            return browser.context.isEmpty ? browser.product.rawValue : "\(browser.product.rawValue) · \(browser.context)"
-        } ?? item.path.deletingLastPathComponent().path
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             if removable {
                 CheckBox(isOn: selection, label: "选择\(item.name)")
+                    .help("将此项加入移除预览")
             }
-            Image(systemName: item.kind == .installer ? "externaldrive" : "puzzlepiece.extension")
-                .foregroundStyle(.secondary).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 7) {
-                    Text(title).lineLimit(1)
+            HStack(spacing: 8) {
+                InspectorGlyph(symbol: symbol(for: item), size: 30)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                    Text(extensionSource(item)).font(.caption).foregroundStyle(Theme.inkTertiary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 3)
+                if store.newestExtensionIDs.contains(item.id) {
+                    Text("新增").font(.caption).foregroundStyle(Theme.accentText)
+                }
+                if showsSize(item) {
+                    Text(humanSize(item.size)).font(.caption).monospacedDigit()
+                }
+            }
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture().onEnded {
+                selectedID = item.id
+                isInventoryFocused = true
+            })
+        }
+        .tag(item.id)
+        .inventoryRow(selected: selectedID == item.id)
+        .help(item.path.path)
+        .modifier(FileInspectionRow(url: item.browser?.containingApp ?? item.path, removal: removable ? selection : nil,
+                                    handlesListKeys: isInventoryFocused && selectedID == item.id) {
+            Divider()
+            managementButton(item)
+            Button("添加到排除列表") { store.preferences.addExclusions([item.path], in: .applications) }
+            if removable { Button("预览移除…") { store.removeExtension(item) } }
+        })
+    }
+
+    private func extensionDetails(_ item: ExtensionRecord) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 19) {
+                extensionSummary(item)
+                extensionLocation(item)
+                FlowRow(spacing: 8) {
+                    managementButton(item).buttonStyle(WorkspaceButtonStyle(prominent: true))
                     if store.newestExtensionIDs.contains(item.id) {
-                        Button("新增") { store.markExtensionsSeen([item]) }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
-                            .help("将此项目标为已查看")
-                            .accessibilityLabel("将\(item.name)标为已查看")
+                        Button("标记为已查看") { store.markExtensionsSeen([item]) }
+                    }
+                    if store.canRemoveExtension(item) {
+                        Button("预览移除此项…") { store.removeExtension(item) }
                     }
                 }
-                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                .buttonStyle(WorkspaceButtonStyle())
             }
-            Spacer()
-            if let enabled = item.browser?.enabled ?? item.localEnabled {
-                Text(enabled ? "已启用" : "已停用").font(.caption).foregroundStyle(.secondary)
-                    .help(item.browser == nil ? "按插件所在的资料库目录显示" : "按浏览器个人资料中的偏好记录显示")
+            .padding(Theme.inspectorPadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func extensionSummary(_ item: ExtensionRecord) -> some View {
+        VStack(alignment: .leading, spacing: 15) {
+            InspectorHeading(title: item.name, subtitle: item.browser.map { _ in extensionSource(item) }) {
+                Image(systemName: symbol(for: item))
+                    .font(.system(size: 24, weight: .medium))
+                    .foregroundStyle(Theme.accentText)
+                    .frame(width: 51, height: 51)
+                    .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 13))
+                    .accessibilityHidden(true)
             }
-            Text(showsSize ? humanSize(item.size) : "—").font(.caption)
-            if let browser = item.browser, !isLegacySafari,
-               let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.product.bundleID) {
-                Button(browser.product == .safari ? "打开 Safari" : "在浏览器中管理") {
-                    openManagement(errorTitle: "无法打开浏览器") { try await browser.openManagement(at: app) }
+            WorkspaceRule()
+            HStack(alignment: .top, spacing: 15) {
+                extensionMetric("类别", value: item.kind.rawValue)
+                if let enabled = item.browser?.enabled ?? item.localEnabled {
+                    extensionMetric("状态", value: enabled ? "已启用" : "已停用", enabled: enabled)
+                        .help(item.browser == nil ? "来自插件所在的资料库目录" : "来自浏览器个人资料中的偏好记录")
                 }
-                    .buttonStyle(.borderless)
-                    .disabled(openingManagement)
-                    .help(managementHint(for: browser.product))
-            } else if let pane = item.preferencePane {
-                preferencePaneButton(pane).buttonStyle(.borderless)
+                if showsSize(item) {
+                    extensionMetric("占用空间", value: humanSize(item.size))
+                }
             }
         }
-        .padding(.vertical, 5)
-        .help(item.path.path)
-        .modifier(FileInspectionRow(url: item.browser?.containingApp ?? item.path, removal: removable ? selection : nil) {
-            Divider()
-            if let pane = item.preferencePane { preferencePaneButton(pane) }
-            Button("添加到排除列表") { store.preferences.addExclusions([item.path], in: .applications) }
-            if removable {
-                Button("预览移除…") { store.removeExtension(item) }
+        .padding(17)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.detailWash, in: RoundedRectangle(cornerRadius: 15))
+    }
+
+    private func extensionMetric(_ label: String, value: String, enabled: Bool? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption).foregroundStyle(Theme.inkSecondary)
+            HStack(spacing: 5) {
+                if let enabled {
+                    Circle().fill(enabled ? Theme.success : Theme.inkTertiary)
+                        .frame(width: 6, height: 6).accessibilityHidden(true)
+                }
+                Text(value).font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                    .foregroundStyle(Theme.inkPrimary)
             }
-        })
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func extensionLocation(_ item: ExtensionRecord) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("文件位置").font(Theme.sectionTitle).foregroundStyle(Theme.inkPrimary)
+                .accessibilityAddTraits(.isHeader)
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "folder").foregroundStyle(Theme.inkTertiary)
+                    .accessibilityHidden(true)
+                Text((item.path.path as NSString).abbreviatingWithTildeInPath)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(Theme.inkSecondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                WorkspaceIconButton(title: "在访达中显示", symbol: "arrow.up.right.square") {
+                    FileInspectionActions.reveal(item.path)
+                }
+            }
+            .padding(.leading, 11)
+            .padding(.trailing, 6)
+            .padding(.vertical, 5)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.radius))
+            .overlay(RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(Theme.hairline, lineWidth: 1))
+        }
+    }
+
+    private func symbol(for item: ExtensionRecord) -> String {
+        item.kind == .installer ? "externaldrive" : "puzzlepiece.extension"
+    }
+
+    private func extensionSource(_ item: ExtensionRecord) -> String {
+        guard let browser = item.browser else {
+            return (item.path.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
+        }
+        if browser.isLegacySafariArchive { return "Safari 旧版扩展" }
+        return browser.context.isEmpty ? browser.product.rawValue : "\(browser.product.rawValue) · \(browser.context)"
+    }
+
+    private func showsSize(_ item: ExtensionRecord) -> Bool {
+        item.browser?.product != .safari || (item.browser?.isLegacySafariArchive == true && item.size > 0)
+    }
+
+    @ViewBuilder private func managementButton(_ item: ExtensionRecord) -> some View {
+        if let browser = item.browser, !browser.isLegacySafariArchive,
+           let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.product.bundleID) {
+            Button(browser.product == .safari ? "打开 Safari" : "在浏览器中管理") {
+                openManagement(errorTitle: "无法打开浏览器") { try await browser.openManagement(at: app) }
+            }
+            .disabled(openingManagement)
+            .help(managementHint(for: browser.product))
+        } else if let pane = item.preferencePane {
+            preferencePaneButton(pane)
+        }
     }
 
     private func managementHint(for product: ExtensionRecord.Browser.Product) -> String {
