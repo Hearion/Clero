@@ -26,6 +26,16 @@ struct PermissionStatus: Equatable {
     var appManagementReady: Bool { appManagement ?? appManagementConfirmed }
     /// The trash assistant login item. Nil in builds without the assistant.
     var assistant: SMAppService.Status?
+    /// Clero's privileged helper, which removes apps an installer left owned by the system without asking
+    /// for the password each time. Nil in builds that carry no helper.
+    var administrator: Bool?
+    /// The helper's own Full Disk Access. It runs as a system service, so macOS does not count it as Clero:
+    /// without a grant of its own it is refused any change to another developer's app, root or not.
+    /// Nil when it cannot be read.
+    var administratorAccess: Bool?
+
+    /// The helper is installed and macOS lets it work on apps.
+    var administratorReady: Bool { administrator == true && administratorAccess == true }
 
     static func read() -> PermissionStatus {
         var status = PermissionStatus()
@@ -39,6 +49,11 @@ struct PermissionStatus: Equatable {
             }
         }
         status.assistant = BackgroundAssistantService.status
+        status.administrator = MaintenanceAgentInstallation.isReady(userID: getuid())
+        if status.fullDisk, status.administrator == true {
+            status.administratorAccess = grant("SystemPolicyAllFiles", for: MaintenanceAgentService.name,
+                                               at: MaintenanceAgentInstallation.helperURL)
+        }
         return status
     }
 
@@ -62,16 +77,19 @@ struct PermissionSetupSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var status = PermissionStatus()
     @State private var openedSettings = false
+    @State private var authorizing = false
+    @State private var authorizationError: String?
 
     var body: some View {
         VStack(spacing: 0) {
             header
             ScrollView {
                 VStack(spacing: 10) {
-                    // Only what Clero cannot work without. The background assistant and the administrator
-                    // password are asked for where they are turned on, so they never add to this list.
+                    // What Clero cannot work without, then the one optional grant that removals may need.
+                    // The background assistant is asked for where it is turned on.
                     fullDiskRow
                     appManagementRow
+                    if status.administrator != nil { administratorRow }
                 }
                 .padding(.horizontal, 24).padding(.vertical, 16)
             }
@@ -156,7 +174,7 @@ struct PermissionSetupSheet: View {
             Button("打开系统设置") {
                 openedSettings = true
                 FullDiskAccess.openSettings()
-                PermissionDragPanel.shared.show(pane: "AllFiles", title: "完全磁盘访问权限", targets: fullDiskTargets)
+                PermissionDragPanel.shared.show(pane: "AllFiles", title: "完全磁盘访问权限", targets: allFilesTargets)
             }
             .buttonStyle(ChipButtonStyle())
         }
@@ -221,6 +239,68 @@ struct PermissionSetupSheet: View {
         }
     }
 
+    /// Not a privacy switch: installing the helper takes the administrator password once.
+    private var administratorRow: some View {
+        PermissionRow(symbol: "lock.shield", tint: Color(red: 0.93, green: 0.55, blue: 0.16),
+                      title: "管理员授权", tag: "可选",
+                      detail: "由安装器安装的应用（如 OneDrive、Office）归系统所有，移除它们需要管理员权限。"
+                          + "完成下面两步后由 Clero 维护代理处理，不必每次输入密码。",
+                      state: status.administratorReady ? .granted : .optional) {
+            VStack(alignment: .leading, spacing: 6) {
+                check("安装 Clero 维护代理（输入一次管理员密码）", status.administrator == true)
+                check("在“完全磁盘访问权限”里打开 \(MaintenanceAgentService.name)",
+                      status.administrator == true ? status.administratorAccess : false,
+                      unknown: "无法读取")
+                if let authorizationError {
+                    Text(authorizationError).font(.system(size: 11)).foregroundStyle(Theme.cautionText)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if !status.administratorReady {
+                    Text(status.administrator == true
+                         ? "维护代理是独立的系统服务，macOS 不把它算作 Clero，需要单独打开它的开关。列表里没有它时，把指引里的图标拖进去。"
+                         : "维护代理也用于“维护”页的任务，可在“维护”页移除。Clero 更新后这两步可能需要重做。")
+                        .font(.system(size: 11)).foregroundStyle(Theme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } actions: {
+            if status.administrator == true {
+                Button("打开系统设置") {
+                    openedSettings = true
+                    FullDiskAccess.openSettings()
+                    PermissionDragPanel.shared.show(pane: "AllFiles", title: "完全磁盘访问权限", targets: allFilesTargets)
+                }
+                .buttonStyle(ChipButtonStyle())
+            } else {
+                Button(authorizing ? "正在等待授权…" : "授权…") { authorizeAdministrator() }
+                    .buttonStyle(ChipButtonStyle())
+                    .disabled(authorizing)
+            }
+        }
+    }
+
+    private var administratorTargets: [PermissionDragTarget] {
+        status.administrator == true && status.administratorAccess != true
+            ? [.init(url: MaintenanceAgentInstallation.helperURL, name: "Clero 维护代理")] : []
+    }
+
+    /// Everything still waiting for its switch in the Full Disk Access list.
+    private var allFilesTargets: [PermissionDragTarget] { fullDiskTargets + administratorTargets }
+
+    private func authorizeAdministrator() {
+        authorizing = true
+        authorizationError = nil
+        Task {
+            do {
+                _ = try await MaintenanceAgentClient.connect(userID: getuid()) {}
+            } catch is MaintenanceAgentInstallation.Cancelled {
+            } catch {
+                authorizationError = error.localizedDescription
+            }
+            authorizing = false
+            refresh()
+        }
+    }
+
     private func check(_ title: String, _ granted: Bool?, unknown: String = "") -> some View {
         HStack(spacing: 6) {
             Image(systemName: granted == true ? "checkmark.circle.fill" : granted == false ? "circle" : "questionmark.circle")
@@ -241,7 +321,7 @@ struct PermissionSetupSheet: View {
             let latest = PermissionStatus.read()
             await MainActor.run {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { status = latest }
-                PermissionDragPanel.shared.update(pane: "AllFiles", title: "完全磁盘访问权限", targets: fullDiskTargets)
+                PermissionDragPanel.shared.update(pane: "AllFiles", title: "完全磁盘访问权限", targets: allFilesTargets)
                 PermissionDragPanel.shared.update(pane: "AppBundles", title: "App 管理", targets: appManagementTargets)
             }
         }
@@ -261,7 +341,7 @@ struct PermissionSetupSheet: View {
 }
 
 /// One permission: tile, name, why Clero needs it, its state and the button that goes to the right place.
-enum PermissionState { case granted, missing, unknown }
+enum PermissionState { case granted, missing, optional, unknown }
 
 struct PermissionRow<Detail: View, Actions: View>: View {
     typealias State = PermissionState
@@ -310,6 +390,8 @@ struct PermissionRow<Detail: View, Actions: View>: View {
                 .foregroundStyle(Theme.success)
         case .missing:
             Text("未开启").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accentText)
+        case .optional:
+            Text("未完成").font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
         case .unknown:
             Text("需确认").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accentText)
         }

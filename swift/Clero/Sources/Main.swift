@@ -3581,10 +3581,20 @@ final class AppStore: ObservableObject {
         if !runningFeishu(for: [target.url]).isEmpty {
             return .failed("飞书正在使用此文件，请退出飞书后重试。", retryable: true)
         }
-        guard !permanent || target.identity.isSymbolicLink || FileManager.default.isDeletableFile(atPath: target.url.path) else {
-            return .failed("当前无法从此位置移除项目。", retryable: true)
+        // An app from an installer package belongs to root. No privacy grant covers that: like Finder, ask
+        // for an administrator once and take the bundle over, then remove it the ordinary way.
+        var ownershipTaken = false
+        func takeOwnership() -> FileRemovalResult? {
+            guard !ownershipTaken, AdministratorOwnership.isNeeded(for: target) else { return nil }
+            ownershipTaken = true
+            do {
+                if try AdministratorOwnership.take(target, recursive: permanent) { return nil }
+                return .failed("此应用由安装器安装，需要管理员授权才能移除。", retryable: true)
+            } catch {
+                return .failed(error.localizedDescription, retryable: target.isCurrent)
+            }
         }
-        do {
+        func remove() throws -> FileRemovalResult {
             if permanent {
                 if target.identity.isSymbolicLink { try target.unlinkSymbolicLink() }
                 else { try FileManager.default.removeItem(at: target.url) }
@@ -3595,6 +3605,21 @@ final class AppStore: ObservableObject {
             return .removed(trashed: trash.flatMap {
                 target.identity.isSymbolicLink ? RemovalTarget(symbolicLinkAt: $0 as URL) : RemovalTarget($0 as URL)
             })
+        }
+        if permanent, !target.identity.isSymbolicLink, !FileManager.default.isDeletableFile(atPath: target.url.path) {
+            guard AdministratorOwnership.isNeeded(for: target) else {
+                return .failed("当前无法从此位置移除项目。", retryable: true)
+            }
+            if let refused = takeOwnership() { return refused }
+        }
+        do {
+            do {
+                return try remove()
+            } catch {
+                guard !ownershipTaken, AdministratorOwnership.isNeeded(for: target) else { throw error }
+                if let refused = takeOwnership() { return refused }
+                return try remove()
+            }
         } catch {
             // macOS refuses to touch another developer's app without App Management. Point at the one place to fix it.
             let code = (error as NSError).code
@@ -5854,9 +5879,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             statusPopover = nil
             if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
             statusItem = nil
+            SystemUsageMonitor.shared.stop()
             return
         }
         guard statusItem == nil else { return }
+        SystemUsageMonitor.shared.start()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let mark = cleroMark.copy() as! NSImage
         mark.size = NSSize(width: 16, height: 16)
@@ -5959,6 +5986,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if let popover = notification.object as? NSPopover, popover === statusPopover {
             statusPopover = nil
             statusPopoverClosedAt = Date()
+            SystemUsageMonitor.shared.isVisible = false
         }
     }
 }

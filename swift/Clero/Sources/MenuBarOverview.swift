@@ -9,10 +9,11 @@ struct MenuBarOverview: View {
     let openSettings: () -> Void
     let reviewTrash: () -> Void
     let quit: () -> Void
-    @State private var usage: SystemUsage?
-    @State private var cpuHistory: [Double] = []
+    @ObservedObject private var monitor = SystemUsageMonitor.shared
 
-    private static let historyLength = 40
+    private var usage: SystemUsage? { monitor.usage }
+    private var cpuHistory: [Double] { monitor.cpuHistory }
+    private static let historyLength = SystemUsageMonitor.historyLength
     private let cpuTint = Color(red: 0.16, green: 0.55, blue: 0.93)
     private let memoryTint = Color(red: 0.36, green: 0.42, blue: 0.95)
     private let diskTint = Color(red: 0.10, green: 0.62, blue: 0.58)
@@ -35,20 +36,11 @@ struct MenuBarOverview: View {
         .background(Theme.chrome)
         .tint(Theme.accent)
         .buttonStyle(WorkspaceButtonStyle())
-        .task {
-            let sampler = SystemUsageSampler()
-            while !Task.isCancelled {
-                let snapshot = await sampler.sample()
-                guard !Task.isCancelled else { return }
-                usage = snapshot
-                if let cpu = snapshot.cpu {
-                    cpuHistory.append(cpu)
-                    if cpuHistory.count > Self.historyLength { cpuHistory.removeFirst(cpuHistory.count - Self.historyLength) }
-                }
-                do { try await Task.sleep(for: .seconds(1)) }
-                catch { return }
-            }
+        .onAppear {
+            monitor.start()
+            monitor.isVisible = true
         }
+        .onDisappear { monitor.isVisible = false }
     }
 
     // MARK: Header
@@ -180,30 +172,44 @@ struct MenuBarOverview: View {
         .help("打开应用程序清单")
     }
 
+    /// Three equal columns on the cards' own grid and corner radius: two shortcuts, then the main action.
     private var footer: some View {
         HStack(spacing: 8) {
             shortcut(.maintenance)
             shortcut(.startup)
-            Spacer(minLength: 4)
-            Button("打开 Clero", action: openWindow)
-                .buttonStyle(WorkspaceButtonStyle(prominent: true))
-                .keyboardShortcut(.defaultAction)
+            Button(action: openWindow) {
+                footerLabel {
+                    Text("打开 Clero").font(.system(size: 12, weight: .semibold))
+                    Image(systemName: "arrow.up.forward").font(.system(size: 9.5, weight: .bold))
+                        .accessibilityHidden(true)
+                }
+                .foregroundStyle(Theme.onAccent)
+                .background(Theme.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(HoverLiftStyle())
+            .keyboardShortcut(.defaultAction)
+            .help("打开 Clero 主窗口")
         }
     }
 
     private func shortcut(_ tab: Tab) -> some View {
         Button { openTab(tab) } label: {
-            HStack(spacing: 6) {
+            footerLabel {
                 TintTile(symbol: tab.symbol, tint: tab.tint, size: 18)
                 Text(tab.rawValue).font(.system(size: 12, weight: .medium))
             }
-            .padding(.leading, 5).padding(.trailing, 10).frame(height: 30)
-            .background(Theme.canvas, in: Capsule())
-            .overlay(Capsule().strokeBorder(Theme.hairline).allowsHitTesting(false))
-            .contentShape(Capsule())
+            .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.cardEdge).allowsHitTesting(false))
         }
         .buttonStyle(HoverLiftStyle())
         .help("打开\(tab.rawValue)")
+    }
+
+    private func footerLabel<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 6) { content() }
+            .lineLimit(1)
+            .frame(maxWidth: .infinity).frame(height: 34)
+            .contentShape(Rectangle())
     }
 
     // MARK: Building blocks

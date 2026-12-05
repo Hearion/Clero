@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import Security
@@ -70,6 +71,20 @@ struct MaintenanceAgentInstallation {
         FileManager.default.fileExists(atPath: config) || FileManager.default.fileExists(atPath: installedHelper)
     }
 
+    /// Where the root helper lives once installed; macOS lists it under this path in privacy settings.
+    static let helperURL = URL(fileURLWithPath: installedHelper)
+
+    /// Whether the helper this build ships is installed and ready, so privileged work needs no further
+    /// password. Nil in builds that carry no helper.
+    static func isReady(userID: uid_t) -> Bool? {
+        #if CLERO_PACKAGED_AGENT
+        guard let installation = try? MaintenanceAgentInstallation(userID: userID) else { return false }
+        return installation.hasCurrentConfiguration && installation.installedHelperMatchesBuild
+        #else
+        return nil
+        #endif
+    }
+
     /// Stops the daemon and removes everything the installer wrote. Needs an administrator, like installing.
     static func uninstall() async throws {
         let script = """
@@ -130,6 +145,11 @@ struct MaintenanceAgentInstallation {
         defer { try? files.removeItem(at: staging) }
         let copy = staging.appendingPathComponent(Self.name)
         try files.copyItem(at: helper, to: copy)
+        // A bare executable shows up in the privacy lists with a blank document icon. A custom icon lives in
+        // extended attributes, outside the signed bytes, and the installer's copy carries it along.
+        if let icon = Bundle.main.url(forResource: "AppIcon", withExtension: "icns").flatMap(NSImage.init(contentsOf:)) {
+            NSWorkspace.shared.setIcon(icon, forFile: copy.path)
+        }
         let script = Self.installationScript(helper: copy, manifest: plist.base64EncodedString(),
                                              expectedHash: MaintenanceAgentBuildSeal.sha256)
         let literal = script.replacingOccurrences(of: "\\", with: "\\\\")

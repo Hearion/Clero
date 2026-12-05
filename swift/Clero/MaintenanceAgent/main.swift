@@ -43,6 +43,66 @@ private actor MaintenanceRunner {
         }
     }
 
+    func takeOwnership(path: String, device: UInt64, inode: UInt64, contents: Bool) -> (Int32, String) {
+        guard !running else { return (-1, "已有维护任务正在执行。") }
+        running = true
+        defer {
+            running = false
+            lastActivity = .now
+        }
+        // Only an app bundle, never anything macOS itself owns, and only the very folder the user reviewed.
+        guard path.hasPrefix("/"), path.hasSuffix(".app"), !path.hasPrefix("/System/"),
+              !path.split(separator: "/").contains("..") else { return (-1, "只能移除应用程序。") }
+        let bundle = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard bundle >= 0 else { return (-1, "无法打开应用：\(String(cString: strerror(errno)))") }
+        defer { close(bundle) }
+        var info = stat()
+        guard fstat(bundle, &info) == 0, UInt64(info.st_ino) == inode,
+              UInt32(truncatingIfNeeded: device) == UInt32(bitPattern: info.st_dev) else {
+            return (-1, "应用的位置已变化，请重新检查移除项目。")
+        }
+        if contents, let failure = Self.claimFolders(inside: bundle, owner: userID, depth: 0) { return (-1, failure) }
+        guard Self.claim(bundle, owner: userID) else {
+            return (-1, "无法更改应用的所有者：\(String(cString: strerror(errno)))")
+        }
+        return (0, "")
+    }
+
+    private static func claim(_ folder: Int32, owner: uid_t) -> Bool {
+        var info = stat()
+        guard fstat(folder, &info) == 0, fchown(folder, owner, gid_t.max) == 0 else { return false }
+        return fchmod(folder, (info.st_mode & 0o7777) | 0o700) == 0
+    }
+
+    /// Deleting a file needs write access to the folder holding it, not to the file, so only folders change
+    /// hands. Files keep their owner: a hard link planted in the bundle can then never hand a system file
+    /// over. Folders are reached through descriptors opened without following links, children before their
+    /// parent, so nothing on the way can be swapped while it still belongs to another account.
+    private static func claimFolders(inside parent: Int32, owner: uid_t, depth: Int) -> String? {
+        guard depth < 64 else { return "应用的文件夹层级过深。" }
+        let listing = dup(parent)
+        guard listing >= 0, let directory = fdopendir(listing) else {
+            if listing >= 0 { close(listing) }
+            return "无法读取应用内容：\(String(cString: strerror(errno)))"
+        }
+        defer { closedir(directory) }
+        while let entry = readdir(directory) {
+            guard entry.pointee.d_type == DT_DIR else { continue }
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+            }
+            guard name != ".", name != ".." else { continue }
+            let child = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard child >= 0 else { continue }
+            defer { close(child) }
+            if let failure = claimFolders(inside: child, owner: owner, depth: depth + 1) { return failure }
+            guard claim(child, owner: owner) else {
+                return "无法更改应用内容的所有者：\(String(cString: strerror(errno)))"
+            }
+        }
+        return nil
+    }
+
     private func command(_ path: String, _ arguments: [String], timeout: TimeInterval) async throws -> CommandResult {
         try await ProcessCommand.run(URL(fileURLWithPath: path), arguments: arguments,
                                      environment: ["LC_ALL": "C", "HOME": "/var/root",
@@ -84,6 +144,14 @@ private final class MaintenanceAgent: NSObject, NSXPCListenerDelegate, Maintenan
         }
         Task {
             let (status, detail) = await runner.run(operation)
+            reply(status, detail)
+        }
+    }
+
+    func takeOwnership(_ path: String, device: UInt64, inode: UInt64, contents: Bool,
+                       reply: @escaping (Int32, String) -> Void) {
+        Task {
+            let (status, detail) = await runner.takeOwnership(path: path, device: device, inode: inode, contents: contents)
             reply(status, detail)
         }
     }

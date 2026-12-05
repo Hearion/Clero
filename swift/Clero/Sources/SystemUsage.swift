@@ -38,14 +38,68 @@ struct SystemUsage: Sendable {
     let storage: StartupStorage?
 }
 
-// Each popover session keeps its own baseline. The first CPU reading needs two samples.
+/// Keeps reading while the menu bar icon is there, so the overview opens on a full CPU trace and current
+/// figures instead of starting from nothing each time.
+@MainActor
+final class SystemUsageMonitor: ObservableObject {
+    static let shared = SystemUsageMonitor()
+    static let historyLength = 40
+
+    @Published private(set) var usage: SystemUsage?
+    @Published private(set) var cpuHistory: [Double] = []
+    /// True while the overview is on screen. Hidden, only the CPU counter is read and nothing is published,
+    /// so no view redraws and the disk is left alone.
+    var isVisible = false {
+        didSet { if isVisible, !oldValue { cpuHistory = recent } }
+    }
+    private var recent: [Double] = []
+    private var sampling: Task<Void, Never>?
+
+    func start() {
+        guard sampling == nil else { return }
+        sampling = Task { [weak self] in
+            let sampler = SystemUsageSampler()
+            while !Task.isCancelled {
+                let visible = self?.isVisible ?? false
+                let snapshot = await sampler.sample(detailed: visible)
+                guard !Task.isCancelled, let self else { return }
+                self.record(snapshot)
+                do { try await Task.sleep(for: .seconds(1)) }
+                catch { return }
+            }
+        }
+    }
+
+    func stop() {
+        sampling?.cancel()
+        sampling = nil
+        recent = []
+        cpuHistory = []
+        usage = nil
+    }
+
+    private func record(_ snapshot: SystemUsage) {
+        if let cpu = snapshot.cpu {
+            recent.append(cpu)
+            if recent.count > Self.historyLength { recent.removeFirst(recent.count - Self.historyLength) }
+        }
+        guard isVisible else { return }
+        cpuHistory = recent
+        // A reading taken just before the overview opened carries the CPU figure only.
+        if snapshot.memory != nil || usage == nil { usage = snapshot }
+    }
+}
+
+// The first CPU reading needs two samples.
 actor SystemUsageSampler {
     private var previousCPU: host_cpu_load_info_data_t?
 
-    func sample() -> SystemUsage {
+    /// `detailed` adds memory and storage, which only the open overview shows.
+    func sample(detailed: Bool = true) -> SystemUsage {
         let host = mach_host_self()
         defer { mach_port_deallocate(mach_task_self_, host) }
-        return SystemUsage(cpu: cpuLoad(host), memory: memoryUsage(host), storage: StartupStorage.read())
+        return SystemUsage(cpu: cpuLoad(host), memory: detailed ? memoryUsage(host) : nil,
+                           storage: detailed ? StartupStorage.read() : nil)
     }
 
     private func cpuLoad(_ host: host_t) -> Double? {

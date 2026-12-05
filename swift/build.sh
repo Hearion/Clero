@@ -40,7 +40,15 @@ for architecture in x86_64 arm64; do
     agent_slices+=("$executable")
 done
 xcrun lipo -create "${agent_slices[@]}" -output "$AGENT_EXECUTABLE"
-codesign --force --sign "$SIGN_IDENTITY" --options runtime --identifier "$AGENT_NAME" "$AGENT_EXECUTABLE"
+# The helper needs its own Full Disk Access grant to work on other developers' apps. As with the bundles
+# below, an ad-hoc signature would lose that grant on every rebuild unless the requirement is pinned; the
+# installed copy lives in a root-owned folder, so only an administrator can put another binary at that path.
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    codesign --force --sign - --options runtime --identifier "$AGENT_NAME" \
+        -r="designated => identifier \"$AGENT_NAME\"" "$AGENT_EXECUTABLE"
+else
+    codesign --force --sign "$SIGN_IDENTITY" --options runtime --identifier "$AGENT_NAME" "$AGENT_EXECUTABLE"
+fi
 codesign --verify --strict --all-architectures "$AGENT_EXECUTABLE"
 agent_hash=$(shasum -a 256 "$AGENT_EXECUTABLE" | awk '{print $1}')
 agent_intel=$(codesign -d --arch x86_64 --verbose=4 "$AGENT_EXECUTABLE" 2>&1 | awk -F= '/^CDHash=/{print $2}')

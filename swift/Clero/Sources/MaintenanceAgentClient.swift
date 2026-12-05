@@ -52,6 +52,19 @@ final class MaintenanceAgentClient {
         }
     }
 
+    func takeOwnership(of path: String, device: UInt64, inode: UInt64, contents: Bool) async throws -> Output {
+        try await withCheckedThrowingContinuation { continuation in
+            guard let proxy = connection.remoteObjectProxyWithErrorHandler({ continuation.resume(throwing: $0) })
+                as? MaintenanceAgentProtocol else {
+                continuation.resume(throwing: CommandFailure("无法连接 Clero 维护代理。"))
+                return
+            }
+            proxy.takeOwnership(path, device: device, inode: inode, contents: contents) { status, detail in
+                continuation.resume(returning: Output(status: status, detail: detail))
+            }
+        }
+    }
+
     private func ping() async throws -> Int32 {
         let expiration = DispatchWorkItem { [connection] in connection.invalidate() }
         // launchd starts the helper on demand, which can take several seconds on a busy Mac.
