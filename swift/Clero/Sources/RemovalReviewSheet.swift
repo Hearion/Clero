@@ -66,6 +66,18 @@ struct RemoveSheet: View {
 
     private var resetting: Bool { store.appRemovalReview?.origin == .reset }
 
+    private var showsResult: Bool {
+        store.removalProgress == nil && store.runningRemovalApps.isEmpty && !store.lastRemoved.isEmpty
+    }
+
+    private var resultSucceeded: Bool {
+        store.lastRemovalSucceeded && store.removalFailures.isEmpty && !store.canRetryRemoval && !store.canRetryRestore
+    }
+
+    /// A clean result is a short confirmation, so the sheet shrinks instead of leaving a blank page.
+    private var compactResult: Bool { showsResult && resultSucceeded }
+    private var compactSheet: Bool { compactResult || store.removalProgress != nil }
+
     var body: some View {
         Group {
             if let progress = store.removalProgress {
@@ -78,7 +90,8 @@ struct RemoveSheet: View {
                 preview
             }
         }
-        .frame(width: 718, height: 510)
+        .frame(width: compactSheet ? 460 : 718, height: store.removalProgress != nil ? 360 : compactResult ? 300 : 510)
+        .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.9), value: compactSheet)
         .foregroundStyle(Theme.inkPrimary)
         .background(Theme.canvas)
     }
@@ -141,14 +154,14 @@ struct RemoveSheet: View {
             .frame(maxHeight: .infinity)
             .background(Theme.surface)
 
-            WorkspaceFooter {
-                cancelButton("取消")
-                Spacer(minLength: 10)
+            SheetFooter {
                 previewTotals(totals)
                 Spacer(minLength: 10)
+                cancelButton("取消")
                 if store.restoring {
                     Button("恢复到原位置", action: store.confirmPreview)
-                        .buttonStyle(WorkspaceButtonStyle(prominent: true)).disabled(totals.count == 0)
+                        .buttonStyle(WorkspaceButtonStyle(prominent: true, large: true))
+                        .keyboardShortcut(.defaultAction).disabled(totals.count == 0)
                 } else {
                     let action = permanent ? "永久删除" : totals.dockCount > 0 ? "移除" : resetting ? "重置" : "移到废纸篓"
                     Button(role: .destructive, action: store.confirmPreview) {
@@ -292,54 +305,60 @@ struct RemoveSheet: View {
     }
 
     private func removalInProgress(_ progress: RemovalProgress) -> some View {
-        let title = store.restoring ? "正在恢复项目" : resetting ? "正在重置应用程序" : "正在移除项目"
-        let saving = store.restoring ? "正在保存恢复记录…" : "正在保存移除记录…"
-        let percent = progress.total > 0 ? min(100, Int(100 * Double(progress.processed) / Double(progress.total))) : 0
+        let permanent = !store.restoring && store.previewRemovalMethod == .permanent
+        let title = store.restoring ? "正在放回原位置" : resetting ? "正在重置应用程序"
+            : permanent ? "正在永久删除" : "正在移到废纸篓"
+        let fraction = progress.total > 0 ? min(1, Double(progress.processed) / Double(progress.total)) : 0
+        let currentName = progress.currentPath.map { (($0 as NSString).lastPathComponent) }
         return VStack(spacing: 0) {
-            heading(title, subtitle: nil, symbol: store.restoring ? "arrow.uturn.backward" : "trash")
-            VStack(alignment: .leading, spacing: 16) {
+            RemovalScene(mode: store.restoring ? .restore : permanent ? .erase : .trash,
+                         currentPath: progress.currentPath, paused: progress.stopRequested)
+                .frame(height: 150)
+                .padding(.top, 18)
+            VStack(spacing: 6) {
+                Text(title).font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 if progress.total == 0 {
-                    ProgressView(saving).progressViewStyle(.linear)
+                    Text(store.restoring ? "正在保存恢复记录…" : "正在保存移除记录…")
+                        .font(.callout).foregroundStyle(Theme.inkTertiary)
                 } else {
-                    HStack(alignment: .firstTextBaseline) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("处理进度").font(Theme.sectionTitle)
-                            Text("已处理 \(progress.processed.formatted()) / \(progress.total.formatted()) 项")
-                                .font(.callout).foregroundStyle(Theme.inkTertiary).monospacedDigit()
-                        }
-                        Spacer()
-                        Text("\(percent)%").font(.system(size: 25, weight: .medium)).monospacedDigit()
-                            .foregroundStyle(Theme.accentText)
-                    }
-                    ProgressView(value: Double(progress.processed), total: Double(progress.total))
-                        .progressViewStyle(.linear)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("当前项目").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.inkSecondary)
-                        Text(progress.currentPath.map(displayPath) ?? "正在准备…")
-                            .font(.callout).foregroundStyle(Theme.inkTertiary)
-                            .lineLimit(1).truncationMode(.middle)
-                            .help(progress.currentPath ?? "")
-                    }
-                    .padding(.horizontal, 13)
-                    .frame(maxWidth: .infinity, minHeight: 62, maxHeight: 62, alignment: .leading)
-                    .background(Theme.inset, in: RoundedRectangle(cornerRadius: Theme.radius))
+                    Text(progress.stopRequested ? "正在停止，当前项目处理完后结束"
+                         : currentName ?? "正在准备…")
+                        .font(.callout).foregroundStyle(Theme.inkTertiary)
+                        .lineLimit(1).truncationMode(.middle)
+                        .frame(maxWidth: 340)
+                        .help(progress.currentPath ?? "")
                 }
             }
-            .padding(Theme.inspectorPadding)
-            .frame(maxHeight: .infinity)
             if progress.total > 0 {
-                WorkspaceFooter {
-                    if progress.stopRequested {
-                        Label("正在停止，等待当前项目处理完成。", systemImage: "pause.circle")
-                            .font(.callout).foregroundStyle(Theme.inkSecondary).lineLimit(1)
+                HStack(spacing: 10) {
+                    GeometryReader { bar in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Theme.inset)
+                            Capsule().fill(LinearGradient(colors: [Theme.accent.opacity(0.75), Theme.accent],
+                                                          startPoint: .leading, endPoint: .trailing))
+                                .frame(width: max(6, bar.size.width * fraction))
+                                .animation(.easeOut(duration: 0.25), value: fraction)
+                        }
                     }
-                    Spacer()
-                    Button("停止", action: store.stopRemoval)
-                        .buttonStyle(WorkspaceButtonStyle()).keyboardShortcut(.cancelAction)
-                        .disabled(progress.stopRequested)
+                    .frame(height: 6)
+                    Text("\(progress.processed.formatted()) / \(progress.total.formatted())")
+                        .font(.system(size: 11.5, weight: .medium)).monospacedDigit()
+                        .foregroundStyle(Theme.inkSecondary)
+                        .fixedSize()
                 }
+                .padding(.horizontal, 46).padding(.top, 16)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("已处理 \(progress.processed) 项，共 \(progress.total) 项")
+            }
+            Spacer(minLength: 0)
+            if progress.total > 0 {
+                Button("停止", action: store.stopRemoval)
+                    .buttonStyle(WorkspaceButtonStyle(large: true)).keyboardShortcut(.cancelAction)
+                    .disabled(progress.stopRequested)
+                    .padding(.bottom, 20)
             }
         }
+        .frame(maxWidth: .infinity)
     }
 
     private var runningApplications: some View {
@@ -367,53 +386,171 @@ struct RemoveSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(Theme.inspectorPadding)
             }
-            WorkspaceFooter {
-                Button("取消", action: store.cancelRunningRemoval)
-                    .buttonStyle(WorkspaceButtonStyle()).keyboardShortcut(.cancelAction)
-                Spacer()
+            SheetFooter {
                 Button("强制退出并移除", role: .destructive, action: store.forceQuitForRemoval)
+                    .buttonStyle(.borderless).foregroundStyle(Theme.destructiveText)
                     .disabled(store.quittingRemovalApps)
+                Spacer()
+                Button("取消", action: store.cancelRunningRemoval)
+                    .buttonStyle(WorkspaceButtonStyle(large: true)).keyboardShortcut(.cancelAction)
                 Button("继续移除", action: store.confirmPreview)
-                    .buttonStyle(WorkspaceButtonStyle(prominent: true)).disabled(store.quittingRemovalApps)
+                    .buttonStyle(WorkspaceButtonStyle(prominent: true, large: true))
+                    .keyboardShortcut(.defaultAction).disabled(store.quittingRemovalApps)
             }
         }
     }
 
-    private var result: some View {
-        let title = store.restoring ? "恢复结果" : resetting ? "重置结果" : "移除结果"
+    @ViewBuilder private var result: some View {
+        if resultSucceeded { successResult } else { detailedResult }
+    }
+
+    /// A finished batch with nothing left to do: one centred confirmation instead of an empty report page.
+    private var successResult: some View {
+        let lines = store.lastRemoved.split(separator: "\n").map(String.init)
+        let toTrash = !store.restoring && store.previewRemovalMethod != .permanent
+        let title = store.restoring ? "恢复完成" : resetting ? "重置完成" : "移除完成"
         return VStack(spacing: 0) {
-            heading(title, subtitle: nil, symbol: "list.bullet.clipboard")
+            Spacer(minLength: 18)
+            Image(systemName: "checkmark").font(.system(size: 24, weight: .bold))
+                .foregroundStyle(Theme.success)
+                .frame(width: 58, height: 58)
+                .background(Theme.successSoft, in: Circle())
+                .accessibilityHidden(true)
+            Text(title).font(Theme.pageTitle).padding(.top, 14).accessibilityAddTraits(.isHeader)
+            VStack(spacing: 4) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    Text(line).foregroundStyle(Theme.inkSecondary)
+                }
+                if store.restoring {
+                    Text("项目已回到原来的位置。").foregroundStyle(Theme.inkTertiary)
+                } else if toTrash {
+                    Text("可在「移除历史」中恢复到原位置。").foregroundStyle(Theme.inkTertiary)
+                }
+            }
+            .font(.callout).multilineTextAlignment(.center).textSelection(.enabled)
+            .padding(.top, 6).padding(.horizontal, 28)
+            Spacer(minLength: 18)
+            HStack(spacing: 10) {
+                if toTrash {
+                    Button("查看移除历史") {
+                        store.showRemove = false
+                        store.tab = .history
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(large: true))
+                }
+                doneButton(prominent: true)
+            }
+            .padding(.bottom, 24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.canvas)
+    }
+
+    private var detailedResult: some View {
+        let succeeded = false
+        let lines = store.lastRemoved.split(separator: "\n").map(String.init)
+        let title = store.restoring ? (succeeded ? "恢复完成" : "恢复未全部完成")
+            : resetting ? (succeeded ? "重置完成" : "重置未全部完成")
+            : succeeded ? "移除完成" : "移除未全部完成"
+        let toTrash = !store.restoring && store.previewRemovalMethod != .permanent
+        return VStack(spacing: 0) {
+            heading(title, subtitle: lines.first,
+                    symbol: succeeded ? "checkmark" : "exclamationmark.triangle",
+                    tone: succeeded ? .success : .warning)
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    Text(store.lastRemoved).textSelection(.enabled)
-                    ForEach(store.removalFailures) { failure in
-                        WorkspaceRule()
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(displayPath(failure.url)).font(.callout).textSelection(.enabled)
-                            Text(failure.message).font(.caption).foregroundStyle(Theme.inkTertiary)
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(Array(lines.dropFirst().enumerated()), id: \.offset) { _, line in
+                        Label(line, systemImage: "info.circle").font(.callout)
+                            .foregroundStyle(Theme.inkSecondary).textSelection(.enabled)
+                    }
+                    if succeeded && toTrash {
+                        Label("可在「移除历史」中把这些项目恢复到原位置。", systemImage: "clock.arrow.circlepath")
+                            .font(.callout).foregroundStyle(Theme.inkSecondary)
+                    }
+                    if store.removalFailures.contains(where: { $0.message == RestoreStatus.trashAccessDenied.rawValue }) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "lock.shield").foregroundStyle(Theme.cautionText).accessibilityHidden(true)
+                            Text("Clero 没有“完全磁盘访问权限”，无法从废纸篓取回文件。授权后重新打开 Clero 再试。")
+                                .font(.callout).foregroundStyle(Theme.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Button("检查权限") {
+                                store.showRemove = false
+                                // Let this sheet finish closing before the settings sheet opens.
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { store.openDiskAccessSettings() }
+                            }
+                            .buttonStyle(WorkspaceButtonStyle())
                         }
+                        .padding(12)
+                        .background(Theme.cautionSoft, in: RoundedRectangle(cornerRadius: Theme.workspaceRadius))
+                    }
+                    if !store.removalFailures.isEmpty {
+                        Text("未完成的项目（\(store.removalFailures.count.formatted())）").font(Theme.sectionTitle)
+                            .padding(.top, lines.count > 1 ? 4 : 0)
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(store.removalFailures) { failure in
+                                HStack(alignment: .top, spacing: 10) {
+                                    Image(systemName: "exclamationmark.circle").foregroundStyle(Theme.cautionText)
+                                        .font(.system(size: 13)).padding(.top, 1).accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(failure.url.lastPathComponent).font(.system(size: 13, weight: .medium))
+                                        Text(displayPath(failure.url.deletingLastPathComponent()))
+                                            .font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
+                                            .lineLimit(1).truncationMode(.middle)
+                                        Text(failure.message).font(.caption).foregroundStyle(Theme.cautionText)
+                                    }
+                                    .textSelection(.enabled)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 12).padding(.vertical, 9).help(failure.url.path)
+                                if failure.id != store.removalFailures.last?.id { WorkspaceRule().padding(.leading, 35) }
+                            }
+                        }
+                        .background(Theme.canvas, in: RoundedRectangle(cornerRadius: Theme.workspaceRadius))
+                        .overlay(RoundedRectangle(cornerRadius: Theme.workspaceRadius)
+                            .strokeBorder(Theme.hairline, lineWidth: 1).allowsHitTesting(false))
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(Theme.inspectorPadding)
             }
-            WorkspaceFooter {
-                cancelButton("完成")
+            .frame(maxHeight: .infinity)
+            .background(store.removalFailures.isEmpty ? Theme.canvas : Theme.surface)
+            SheetFooter {
+                if succeeded && toTrash {
+                    Button("查看移除历史") {
+                        store.showRemove = false
+                        store.tab = .history
+                    }
+                    .buttonStyle(WorkspaceButtonStyle(large: true))
+                }
                 Spacer()
                 if store.canRetryRestore {
                     let title = store.needsRestoreHistorySave && store.previewItemCount == 0 ? "重试保存恢复记录"
                         : store.wasRestoreStopped ? "继续恢复" : "重试恢复"
-                    Button(title, action: store.retryRestore).buttonStyle(WorkspaceButtonStyle(prominent: true))
+                    doneButton(prominent: false)
+                    Button(title, action: store.retryRestore)
+                        .buttonStyle(WorkspaceButtonStyle(prominent: true, large: true))
                 } else if store.canRetryRemoval {
+                    doneButton(prominent: false)
                     if retryIsPermanent {
                         Button(retryTitle, role: .destructive, action: store.retryRemoval)
                             .buttonStyle(DestructiveButtonStyle())
                     } else {
-                        Button(retryTitle, action: store.retryRemoval).buttonStyle(WorkspaceButtonStyle(prominent: true))
+                        Button(retryTitle, action: store.retryRemoval)
+                            .buttonStyle(WorkspaceButtonStyle(prominent: true, large: true))
                     }
+                } else {
+                    doneButton(prominent: true)
                 }
             }
         }
+    }
+
+    private func doneButton(prominent: Bool) -> some View {
+        Button("完成") { store.showRemove = false }
+            .buttonStyle(WorkspaceButtonStyle(prominent: prominent, large: true))
+            .keyboardShortcut(prominent ? .defaultAction : .cancelAction)
     }
 
     private var retryTitle: String {
@@ -430,19 +567,46 @@ struct RemoveSheet: View {
         store.previewItemCount > store.previewDockCount && store.previewRemovalMethod == .permanent
     }
 
+    private enum HeadingTone {
+        case standard, danger, success, warning
+
+        var ink: Color {
+            switch self {
+            case .standard: return Theme.accentText
+            case .danger: return Theme.destructiveText
+            case .success: return Theme.success
+            case .warning: return Theme.cautionText
+            }
+        }
+
+        var wash: Color {
+            switch self {
+            case .standard: return Theme.accentSoft
+            case .danger: return Theme.destructiveSoft
+            case .success: return Theme.successSoft
+            case .warning: return Theme.cautionSoft
+            }
+        }
+    }
+
     private func heading(_ title: String, subtitle: String?, symbol: String, warning: Bool = false) -> some View {
+        heading(title, subtitle: subtitle, symbol: symbol, tone: warning ? .danger : .standard)
+    }
+
+    private func heading(_ title: String, subtitle: String?, symbol: String, tone: HeadingTone) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 13) {
-                Image(systemName: symbol).font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(warning ? Theme.destructiveText : Theme.accentText)
+                Image(systemName: symbol).font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(tone.ink)
                     .frame(width: 46, height: 46)
-                    .background(warning ? Theme.destructiveSoft : Theme.accentSoft,
-                                in: RoundedRectangle(cornerRadius: 11))
+                    .background(tone.wash, in: RoundedRectangle(cornerRadius: 11))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title).font(Theme.pageTitle).accessibilityAddTraits(.isHeader)
                     if let subtitle {
-                        Text(subtitle).font(.callout).foregroundStyle(warning ? Theme.destructiveText : Theme.inkSecondary)
+                        Text(subtitle).font(.callout)
+                            .foregroundStyle(tone == .danger ? Theme.destructiveText : Theme.inkSecondary)
+                            .textSelection(.enabled)
                     }
                 }
                 Spacer()
@@ -457,7 +621,7 @@ struct RemoveSheet: View {
 
     private func cancelButton(_ title: String) -> some View {
         Button(title) { store.showRemove = false }
-            .buttonStyle(WorkspaceButtonStyle()).keyboardShortcut(.cancelAction)
+            .buttonStyle(WorkspaceButtonStyle(large: true)).keyboardShortcut(.cancelAction)
     }
 
     private func notice(_ text: String) -> some View {
@@ -467,4 +631,132 @@ struct RemoveSheet: View {
     private func displayPath(_ url: URL) -> String { displayPath(url.path) }
 
     private func displayPath(_ path: String) -> String { (path as NSString).abbreviatingWithTildeInPath }
+}
+
+/// Footer for dialog sheets: taller than the workspace footer so the large buttons have room.
+struct SheetFooter<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            WorkspaceRule()
+            HStack(spacing: 10) { content }
+                .padding(.horizontal, Theme.inspectorPadding).padding(.vertical, 12)
+                .frame(minHeight: 60)
+                .background(Theme.toolbar)
+        }
+    }
+}
+
+
+/// The small scene shown while files are being moved: documents arc into the Trash, burn away when they
+/// are deleted for good, or rise back out of the Trash into a folder when they are restored.
+struct RemovalScene: View {
+    enum Mode { case trash, erase, restore }
+    let mode: Mode
+    let currentPath: String?
+    var paused = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private let period = 1.25
+    private let flyers = 3
+
+    var body: some View {
+        let icon = currentPath.map { WorkspaceIcons.file(URL(fileURLWithPath: $0)) }
+        TimelineView(.animation(minimumInterval: 1 / 60, paused: reduceMotion || paused)) { timeline in
+            let time = timeline.date.timeIntervalSinceReferenceDate
+            GeometryReader { geometry in
+                let size = geometry.size
+                let bin = CGPoint(x: size.width / 2 + (mode == .restore ? -70 : 60), y: size.height - 46)
+                let folder = CGPoint(x: size.width / 2 + 80, y: size.height - 46)
+                ZStack {
+                    Ellipse().fill(Theme.accent.opacity(0.08))
+                        .frame(width: 260, height: 26)
+                        .position(x: size.width / 2, y: size.height - 8)
+                    if mode == .restore {
+                        target(symbol: "folder.fill", tint: Theme.accent, bump: bump(time))
+                            .position(folder)
+                    }
+                    target(symbol: mode == .erase ? "flame.fill" : "trash.fill",
+                           tint: mode == .erase ? Theme.destructive : Theme.accent,
+                           bump: mode == .restore ? 0 : bump(time))
+                        .position(bin)
+                    if !reduceMotion {
+                        ForEach(0..<flyers, id: \.self) { index in
+                            let t = progress(time, index)
+                            let lane = CGFloat(index) - 1
+                            let start = mode == .restore
+                                ? CGPoint(x: bin.x, y: bin.y - 20)
+                                : CGPoint(x: size.width / 2 - 150 + lane * 14, y: size.height / 2 - 10 + lane * 22)
+                            let end = mode == .restore ? CGPoint(x: folder.x, y: folder.y - 12) : CGPoint(x: bin.x, y: bin.y - 26)
+                            document(icon: index == 0 ? icon : nil)
+                                .scaleEffect(scale(t))
+                                .rotationEffect(.degrees((mode == .restore ? -1 : 1) * 32 * t))
+                                .opacity(opacity(t))
+                                .position(arc(from: start, to: end, t: t, height: mode == .restore ? 70 : 54))
+                        }
+                    } else {
+                        document(icon: icon).position(x: size.width / 2 - 90, y: size.height / 2)
+                    }
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func progress(_ time: Double, _ index: Int) -> Double {
+        let shifted = time + Double(index) * period / Double(flyers)
+        return shifted.truncatingRemainder(dividingBy: period) / period
+    }
+
+    /// The target gives a small bounce each time a document lands in it.
+    private func bump(_ time: Double) -> CGFloat {
+        let step = period / Double(flyers)
+        let sinceLanding = (time + step).truncatingRemainder(dividingBy: step) / step
+        return sinceLanding < 0.35 ? CGFloat(sin(sinceLanding / 0.35 * .pi)) : 0
+    }
+
+    private func arc(from start: CGPoint, to end: CGPoint, t: Double, height: CGFloat) -> CGPoint {
+        let eased = CGFloat(t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2)
+        let lift = height * 4 * eased * (1 - eased)
+        return CGPoint(x: start.x + (end.x - start.x) * eased, y: start.y + (end.y - start.y) * eased - lift)
+    }
+
+    private func scale(_ t: Double) -> CGFloat {
+        let appear = min(1, t / 0.15)
+        return CGFloat(0.55 + 0.45 * appear) * CGFloat(1 - 0.5 * pow(t, 3))
+    }
+
+    private func opacity(_ t: Double) -> Double {
+        if t < 0.12 { return t / 0.12 }
+        if t > 0.86 { return max(0, (1 - t) / 0.14) }
+        return 1
+    }
+
+    private func document(icon: NSImage?) -> some View {
+        Group {
+            if let icon {
+                Image(nsImage: icon).resizable().interpolation(.high)
+            } else {
+                Image(systemName: "doc.fill").resizable().scaledToFit()
+                    .foregroundStyle(Theme.inkTertiary.opacity(0.55))
+                    .padding(4)
+            }
+        }
+        .frame(width: 38, height: 38)
+        .shadow(color: Theme.cardShadow, radius: 4, y: 2)
+    }
+
+    private func target(symbol: String, tint: Color, bump: CGFloat) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 34, weight: .medium))
+            .foregroundStyle(.white)
+            .frame(width: 78, height: 78)
+            .background {
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(LinearGradient(colors: [tint.opacity(0.78), tint], startPoint: .top, endPoint: .bottom))
+                    .shadow(color: tint.opacity(0.32), radius: 12, y: 6)
+            }
+            .scaleEffect(x: 1 + 0.06 * bump, y: 1 - 0.07 * bump, anchor: .bottom)
+    }
 }

@@ -52,8 +52,19 @@ for size in 16 32 128 256 512; do
         --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET" -o "$STAGED_APP/Contents/Resources/AppIcon.icns"
-codesign --force --sign - "$TRASH_ASSISTANT"
-codesign --force --sign - "$STAGED_APP"
+# Privacy grants such as Full Disk Access are tied to the designated requirement. An ad-hoc signature's
+# default requirement is the build's hash, so every rebuild silently lost the grant. Local builds therefore
+# pin the requirement to the bundle identifier; set CLERO_SIGN_IDENTITY to sign with a real certificate.
+SIGN_IDENTITY="${CLERO_SIGN_IDENTITY:--}"
+sign_bundle() {
+    if [[ "$SIGN_IDENTITY" == "-" ]]; then
+        codesign --force --sign - -r="designated => identifier \"$2\"" "$1"
+    else
+        codesign --force --options runtime --sign "$SIGN_IDENTITY" "$1"
+    fi
+}
+sign_bundle "$TRASH_ASSISTANT" local.clero.trashassistant
+sign_bundle "$STAGED_APP" local.clero
 codesign --verify --strict --all-architectures "$TRASH_ASSISTANT"
 codesign --verify --deep --strict --all-architectures "$STAGED_APP"
 

@@ -157,13 +157,14 @@ struct ExtensionsPane: View {
                         })
                     }
                 }
+                selectionFooter
             }
         } inspector: {
             VStack(spacing: 0) {
                 PaneBar(title: "扩展详情") {}
                 WorkspaceRule()
                 if let item = visibleRows.first(where: { $0.id == selectedID }) {
-                    extensionDetails(item).id(item.id)
+                    extensionDetails(item).id(item.id).selectionReveal(item.id)
                 } else {
                     EmptyState(symbol: "puzzlepiece.extension", title: "选择一个扩展",
                                message: "查看它的来源、状态和管理选项。")
@@ -182,6 +183,24 @@ struct ExtensionsPane: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(managementFailure?.message ?? "")
+        }
+    }
+
+    /// Checking rows happens in this list, so its select-all lives under the list rather than beside the details.
+    private var selectionFooter: some View {
+        let removable = store.extensionMatches.filter(store.canRemoveExtension)
+        let checked = removable.filter { store.selectedExtensionIDs.contains($0.id) }.count
+        let state: AppRemovalCheck = checked == 0 ? .none : checked == removable.count ? .all : .some
+        return WorkspaceFooter {
+            CheckBox(state: state, label: "全选可移除的扩展", enabled: !removable.isEmpty) {
+                store.setExtensionsChecked(state != .all, items: removable)
+            }
+            Text(removable.isEmpty ? "没有可移除的扩展" : checked == 0 ? "全选（\(removable.count) 项可移除）"
+                 : "已选 \(checked) / \(removable.count) 项")
+                .font(.system(size: 12, weight: .medium)).monospacedDigit()
+                .foregroundStyle(checked == 0 ? Theme.inkSecondary : Theme.accentText)
+                .onTapGesture { if !removable.isEmpty { store.setExtensionsChecked(state != .all, items: removable) } }
+            Spacer(minLength: 0)
         }
     }
 
@@ -359,7 +378,7 @@ struct ExtensionsPane: View {
                 Image(systemName: "folder").foregroundStyle(Theme.inkTertiary)
                     .accessibilityHidden(true)
                 Text((item.path.path as NSString).abbreviatingWithTildeInPath)
-                    .font(.system(.caption, design: .monospaced))
+                    .font(.system(size: 11))
                     .foregroundStyle(Theme.inkSecondary)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)

@@ -418,6 +418,17 @@ enum Tab: String, CaseIterable, Identifiable {
         case .history: return "clock.arrow.circlepath"
         }
     }
+    /// Each destination has its own colour so the sidebar reads at a glance.
+    var tint: Color {
+        switch self {
+        case .applications: return Color(red: 0.20, green: 0.47, blue: 0.98)
+        case .remains: return Color(red: 0.98, green: 0.56, blue: 0.16)
+        case .startup: return Color(red: 0.19, green: 0.73, blue: 0.42)
+        case .extensions: return Color(red: 0.58, green: 0.36, blue: 0.95)
+        case .openWith: return Color(red: 0.07, green: 0.68, blue: 0.78)
+        case .history: return Color(red: 0.36, green: 0.40, blue: 0.93)
+        }
+    }
     var subtitle: String {
         switch self {
         case .applications: return "应用与关联文件"
@@ -1676,10 +1687,15 @@ func lastOpenedDescription(_ date: Date?, asOf now: Date = Date()) -> String {
     if difference < 0 {
         return date.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh-Hans")))
     }
+    return relativeDateFormatter.localizedString(for: date, relativeTo: now)
+}
+
+/// Shared because creating a formatter per row is costly; only read on the main thread.
+private let relativeDateFormatter: RelativeDateTimeFormatter = {
     let formatter = RelativeDateTimeFormatter()
     formatter.locale = Locale(identifier: "zh-Hans")
-    return formatter.localizedString(for: date, relativeTo: now)
-}
+    return formatter
+}()
 
 // MARK: - State
 
@@ -1717,8 +1733,14 @@ final class AppStore: ObservableObject {
     @Published private(set) var defaultApplicationChanging = false
     @Published var defaultApplicationError: String?
     @Published private(set) var removals: [RemovalEntry] = [] {
-        didSet { historyRevision &+= 1 }
+        didSet {
+            historyRevision &+= 1
+            refreshHistoryStatuses()
+        }
     }
+    /// Restore states read off the main thread; each one stats files, so views never compute them while drawing.
+    @Published private(set) var historyStatuses: [UUID: RestoreStatus] = [:]
+    private var historyStatusTask: Task<Void, Never>?
     private var historyRevision = 0
     private var historyReadTask: Task<Void, Never>?
     @Published private(set) var historyError: String?
@@ -1779,6 +1801,16 @@ final class AppStore: ObservableObject {
     /// The list on screen came from the first pass of a scan: sizes and associated files are still being read.
     @Published var associatedPending = false
     @Published var showPreferences = false
+    @Published var showDiskAccessPrompt = false
+    private var checkedDiskAccessAtLaunch = false
+
+    /// Once per launch, invite the user to grant Full Disk Access when Clero cannot read protected folders.
+    func promptForDiskAccessIfNeeded() {
+        guard !checkedDiskAccessAtLaunch else { return }
+        checkedDiskAccessAtLaunch = true
+        guard !FullDiskAccess.isGranted, !showRemove, !showPreferences else { return }
+        showDiskAccessPrompt = true
+    }
     @Published var preferencesSection: PreferencesSection = .general
     @Published private(set) var scanAccess = ScanAccessReport()
     @Published var showAbout = false
@@ -1835,7 +1867,9 @@ final class AppStore: ObservableObject {
         get { preferences.expertMode }
         set { preferences.expertMode = newValue }
     }
-    @Published var lastRemoved = ""
+    @Published var lastRemoved = "" { didSet { lastRemovalSucceeded = false } }
+    /// True only while the result sheet shows a batch that finished every item and saved its history.
+    @Published private(set) var lastRemovalSucceeded = false
     @Published private(set) var removalFailures: [FileRemovalFailure] = []
     @Published private(set) var removalProgress: RemovalProgress?
     @Published var removalPreview: [URL] = []
@@ -1878,6 +1912,22 @@ final class AppStore: ObservableObject {
     }
 
     func restoreStatus(for entry: RemovalEntry) -> RestoreStatus { entry.status(using: dock) }
+
+    /// Re-reads every entry's restore state in the background. Bursts of history edits collapse into one pass.
+    func refreshHistoryStatuses() {
+        historyStatusTask?.cancel()
+        let entries = removals
+        let dock = self.dock
+        historyStatusTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled else { return }
+            let statuses = await Task.detached(priority: .userInitiated) {
+                Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0.status(using: dock)) })
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            if self.historyStatuses != statuses { self.historyStatuses = statuses }
+        }
+    }
 
     var canClearHistory: Bool {
         canOpenAppReview && !startupWorking && historyError == nil && !removals.isEmpty
@@ -1937,6 +1987,20 @@ final class AppStore: ObservableObject {
         replaceHistory(try history.save(adding: unwrittenRemovals, restoring: unwrittenRestorations))
         unwrittenRemovals.removeAll()
         unwrittenRestorations.removeAll()
+    }
+
+    /// The per-item save inside removal and restore loops. Saving reads, checks and rewrites the whole history
+    /// file, so it runs off the main thread; the loop still waits for it before touching the next item.
+    private func persistHistoryInBackground() async throws {
+        let adding = unwrittenRemovals
+        let restoring = unwrittenRestorations
+        let history = self.history
+        let saved = try await Task.detached(priority: .userInitiated) {
+            try history.save(adding: adding, restoring: restoring)
+        }.value
+        unwrittenRemovals.removeFirst(min(adding.count, unwrittenRemovals.count))
+        unwrittenRestorations.removeFirst(min(restoring.count, unwrittenRestorations.count))
+        replaceHistory(saved)
     }
 
     var previewItemCount: Int {
@@ -2034,6 +2098,33 @@ final class AppStore: ObservableObject {
         return target
     }
 
+    /// One line under the page title that says what the page holds right now.
+    func headerSummary(for tab: Tab) -> String {
+        func bytes(_ value: Int64) -> String { ByteCountFormatter.string(fromByteCount: value, countStyle: .file) }
+        switch tab {
+        case .applications:
+            if scanning && applications.isEmpty { return "正在查找已安装的应用…" }
+            let rows = applicationRows.filter { preferences.showSystemApps || !$0.isSystem }
+            return "\(rows.count) 个应用，共占用 \(bytes(rows.reduce(0) { $0 + $1.totalSize }))"
+        case .remains:
+            if scanning && remains.isEmpty { return "正在查找残留文件…" }
+            if visibleRemains.isEmpty { return "没有发现残留文件，磁盘很干净" }
+            return "发现 \(visibleRemains.count) 个残留文件，可释放 \(bytes(visibleRemains.reduce(0) { $0 + $1.size }))"
+        case .startup:
+            if startup.isEmpty { return startupWorking ? "正在读取启动项目…" : "登录时自动运行的程序" }
+            let enabled = startup.filter { $0.enabled == true }.count
+            return "\(startup.count) 个启动项目，\(enabled) 个已启用"
+        case .extensions:
+            return extensions.isEmpty ? "系统与浏览器扩展" : "\(extensions.count) 个扩展与插件"
+        case .openWith:
+            return defaults.isEmpty ? "文件类型的默认打开方式" : "\(defaults.count) 种文件类型"
+        case .history:
+            let restorable = historyStatuses.values.filter { $0 == .ready }.count
+            if removals.isEmpty { return "移除过的项目会记录在这里" }
+            return restorable > 0 ? "\(removals.count) 条记录，\(restorable) 项可以恢复" : "\(removals.count) 条记录"
+        }
+    }
+
     private var applicationRows: [AppRecord] {
         if let filteredApplicationRows { return filteredApplicationRows }
         let rows = applicationRows(from: applications, using: preferences)
@@ -2082,7 +2173,8 @@ final class AppStore: ObservableObject {
     }
 
     func canRemoveRemains(_ file: DepRecord) -> Bool {
-        file.selectable && mayRemove(file.path, remainsSource: RemainsGroup.sourceID(file))
+        file.selectable && !preferences.excludesRemains(RemainsGroup.sourceID(file))
+            && preferences.mayRemoveCached(file.path)
     }
 
     func excludeRemains(_ group: RemainsGroup) {
@@ -2123,11 +2215,11 @@ final class AppStore: ObservableObject {
 
     func canRemove(_ app: AppRecord) -> Bool {
         // Until its associated files are known, removing an app would leave them behind.
-        !associatedPending && !app.protected && preferences.mayRemove(app.path)
+        !associatedPending && !app.protected && preferences.mayRemoveCached(app.path)
     }
 
     func canRemove(_ file: DepRecord, from app: AppRecord) -> Bool {
-        canRemove(app) && file.selectable && preferences.mayRemove(file.path)
+        canRemove(app) && file.selectable && preferences.mayRemoveCached(file.path)
     }
 
     private func removableDependencies(_ app: AppRecord) -> [DepRecord] {
@@ -2267,11 +2359,35 @@ final class AppStore: ObservableObject {
         finishInventoryFocus()
     }
 
+    /// Verification ranks arrive one app at a time; publishing each one re-sorted and redrew the whole list.
+    private var verifiedRanks: [String: Int] = [:]
+    private var verificationPublish: Task<Void, Never>?
+
+    private func scheduleVerificationPublish() {
+        guard verificationPublish == nil else { return }
+        let finished = verificationTasks.isEmpty
+        verificationPublish = Task { [weak self] in
+            if !finished { try? await Task.sleep(nanoseconds: 250_000_000) }
+            guard let self else { return }
+            self.verificationPublish = nil
+            guard !Task.isCancelled, !self.verifiedRanks.isEmpty, self.sort.metric == .verification else {
+                self.verifiedRanks.removeAll()
+                return
+            }
+            let ranks = self.verifiedRanks
+            self.verifiedRanks.removeAll()
+            self.sortResults[.verification, default: ApplicationSortResults()].ranks.merge(ranks) { $1 }
+            self.finishInventoryFocus()
+            self.requestVisibleVerification()
+        }
+    }
+
     private func requestVisibleVerification() {
         guard sort.metric == .verification, !scanning, verificationTasks.count < 2 else { return }
         let ranks = sortResults[.verification]?.ranks ?? [:]
         let pending = applicationRows.lazy.filter { app in
-            ranks[app.id] == nil && self.verificationTasks[app.id] == nil && self.matchesAppView(app)
+            ranks[app.id] == nil && self.verifiedRanks[app.id] == nil && self.verificationTasks[app.id] == nil
+                && self.matchesAppView(app)
         }.prefix(2 - verificationTasks.count)
         for app in Array(pending) {
             let id = app.id
@@ -2282,9 +2398,9 @@ final class AppStore: ObservableObject {
                 }.value
                 guard !Task.isCancelled, let self else { return }
                 self.verificationTasks.removeValue(forKey: id)
-                self.sortResults[.verification, default: ApplicationSortResults()].ranks[id] = rank
+                self.verifiedRanks[id] = rank
                 self.requestVisibleVerification()
-                self.finishInventoryFocus()
+                self.scheduleVerificationPublish()
             }
         }
     }
@@ -2292,6 +2408,9 @@ final class AppStore: ObservableObject {
     private func refreshInventorySort(previousFocus: AppRecord?) {
         for task in verificationTasks.values { task.cancel() }
         verificationTasks.removeAll()
+        verificationPublish?.cancel()
+        verificationPublish = nil
+        verifiedRanks.removeAll()
         sortResults.removeAll()
         if selectedApp == nil, let previousFocus {
             let candidates = applicationRows.filter(matchesAppView)
@@ -3552,7 +3671,7 @@ final class AppStore: ObservableObject {
                 if canRetry { retryable.insert(url) }
                 continue
             }
-            do { try persistHistory() }
+            do { try await persistHistoryInBackground() }
             catch {
                 batch.historyWriteError = "移除记录写入失败。\(error.localizedDescription)"
                 break
@@ -3608,6 +3727,7 @@ final class AppStore: ObservableObject {
         removalBatch = batch
         removalFailures = failures
         lastRemoved = batch.summary
+        lastRemovalSucceeded = !batch.stopped && failures.isEmpty && batch.historyWriteError == nil
         removalPreview = removalPreview.filter { retryable.contains($0) }
         if !dockDeferred {
             dockPreview = []
@@ -3661,7 +3781,7 @@ final class AppStore: ObservableObject {
             batch.recovered += 1
             restoredDock = restoredDock || entry.dockRemoval != nil
             selectedHistory.remove(entry.id)
-            do { try persistHistory() }
+            do { try await persistHistoryInBackground() }
             catch {
                 batch.historyWriteError = "恢复记录写入失败。\(error.localizedDescription)"
                 break
@@ -3678,6 +3798,7 @@ final class AppStore: ObservableObject {
         setRestorePreview(pending)
         removalFailures = failures
         lastRemoved = batch.summary
+        lastRemovalSucceeded = !batch.stopped && failures.isEmpty && pending.isEmpty && batch.historyWriteError == nil
         removalProgress = nil
         offerDeferredTrashReviews()
         if !restored.isEmpty { installationsNeedScan = true }
@@ -3725,9 +3846,9 @@ final class AppStore: ObservableObject {
     }
 
     func canRemoveExtension(_ item: ExtensionRecord) -> Bool {
-        item.removable && item.removalTarget?.url.path == item.path.path && preferences.mayRemove(item.path)
-            && item.legacySafariRemoval?.cache.map { preferences.mayRemove($0.url) } != false
-            && item.legacySafariRemoval.map { preferences.mayRemove($0.registry.target.url) } != false
+        item.removable && item.removalTarget?.url.path == item.path.path && preferences.mayRemoveCached(item.path)
+            && item.legacySafariRemoval?.cache.map { preferences.mayRemoveCached($0.url) } != false
+            && item.legacySafariRemoval.map { preferences.mayRemoveCached($0.registry.target.url) } != false
     }
 
     func setExtensionsChecked(_ checked: Bool, items: [ExtensionRecord]) {
@@ -3873,7 +3994,6 @@ struct RootView: View {
                     WorkspacePages(navigation: store.navigation)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: Theme.workspaceRadius))
             }
             .padding(.trailing, 10)
             .padding(.bottom, 10)
@@ -3888,19 +4008,27 @@ struct RootView: View {
         .tint(Theme.accent)
         .overlay { AppReviewOverlay(presentation: store.reviewPresentation) }
         .sheet(isPresented: $store.showRemove, onDismiss: store.endRemovalSheet) {
-            RemoveSheet().environmentObject(store).tint(Theme.accent)
+            RemoveSheet().environmentObject(store).tint(Theme.accent).noFocusRing().buttonStyle(WorkspaceButtonStyle())
                 .interactiveDismissDisabled(store.removalProgress != nil)
         }
         .sheet(isPresented: $store.showPreferences, onDismiss: store.scanAfterSettings) {
-            PreferencesView().environmentObject(store).tint(Theme.accent)
+            PreferencesView().environmentObject(store).tint(Theme.accent).noFocusRing().buttonStyle(WorkspaceButtonStyle())
         }
-        .sheet(isPresented: $store.showAbout) { AboutView().environmentObject(store).tint(Theme.accent) }
-        .sheet(item: $store.permissionsApp) { app in ApplicationPermissionsSheet(app: app).tint(Theme.accent) }
-        .sheet(item: $store.infoApp) { app in AppInfoView(app: app).tint(Theme.accent) }
+        .sheet(isPresented: $store.showDiskAccessPrompt) {
+            DiskAccessPrompt().environmentObject(store).tint(Theme.accent).noFocusRing()
+                .buttonStyle(WorkspaceButtonStyle())
+        }
+        .task {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            store.promptForDiskAccessIfNeeded()
+        }
+        .sheet(isPresented: $store.showAbout) { AboutView().environmentObject(store).tint(Theme.accent).noFocusRing().buttonStyle(WorkspaceButtonStyle()) }
+        .sheet(item: $store.permissionsApp) { app in ApplicationPermissionsSheet(app: app).tint(Theme.accent).noFocusRing().buttonStyle(WorkspaceButtonStyle()) }
+        .sheet(item: $store.infoApp) { app in AppInfoView(app: app).tint(Theme.accent).noFocusRing().buttonStyle(WorkspaceButtonStyle()) }
     }
 
     private var notices: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 8) {
             if store.blockedScanFolderCount > 0 {
                 NoticeBanner(symbol: "exclamationmark.triangle",
                              text: "有 \(store.blockedScanFolderCount) 个位置无法读取，扫描结果可能不完整。",
@@ -3920,6 +4048,12 @@ struct RootView: View {
                 }
             }
         }
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .padding(.bottom, hasNotices ? 10 : 0)
+    }
+
+    private var hasNotices: Bool {
+        store.blockedScanFolderCount > 0 || !store.trashOffers.isEmpty || store.reviewMessage != nil
     }
 }
 
@@ -3948,7 +4082,7 @@ struct WorkspacePages: View {
                     Text("正在打开\(target.rawValue)…").font(.callout).foregroundStyle(Theme.inkSecondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Theme.canvas)
+                .workspaceCard()
                 .zIndex(2)
             }
         }
@@ -3998,7 +4132,7 @@ struct Sidebar: View {
                     ForEach(group.tabs) { tab in
                         SidebarItem(title: tab.rawValue, symbol: tab.symbol, selected: navigation.tab == tab,
                                     badge: tab == .remains ? store.visibleRemains.count : 0,
-                                    drawsSelection: false) {
+                                    drawsSelection: false, tint: tab.tint) {
                             store.tab = tab
                         }
                         .help(tab.subtitle)
@@ -4036,8 +4170,14 @@ struct WorkspaceHeader: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Text(navigation.tab.rawValue).font(Theme.pageTitle).tracking(-0.3)
-                .accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(navigation.tab.rawValue).font(Theme.pageTitle).tracking(-0.3)
+                    .accessibilityAddTraits(.isHeader)
+                Text(store.headerSummary(for: navigation.tab))
+                    .font(.system(size: 12)).foregroundStyle(Theme.inkTertiary)
+                    .lineLimit(1).contentTransition(.numericText())
+                    .animation(.easeOut(duration: 0.2), value: store.headerSummary(for: navigation.tab))
+            }
             Spacer(minLength: 12)
             SearchField(text: $store.search, prompt: searchPrompt)
                 .frame(width: 214)
@@ -4048,8 +4188,8 @@ struct WorkspaceHeader: View {
                 }
             }
         }
-        .padding(.leading, Theme.gutter).padding(.trailing, 4)
-        .frame(height: 53)
+        .padding(.leading, 6).padding(.trailing, 4)
+        .frame(height: 64)
     }
 
     private var searchPrompt: String {
@@ -4272,6 +4412,7 @@ struct AppsPane: View {
                         .listStyle(.inset)
                         .scrollContentBackground(.hidden)
                         .focusable()
+                        .noFocusRing()
                         .focused($isAppListFocused)
                         .background(FileInspectionKeys(focused: isActive && isAppListFocused) { key in
                             performAppKey(key, in: displayedApps)
@@ -4282,15 +4423,12 @@ struct AppsPane: View {
         } inspector: {
             VStack(spacing: 0) {
                 PaneBar(title: "应用详情") {
-                    Picker("查看模式", selection: $store.expertMode) {
-                        Text("概览").tag(false)
-                        Text("专家模式").tag(true)
-                    }
-                    .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
-                    .help("专家模式可逐个勾选应用和关联文件")
+                    WorkspaceSegmented(selection: $store.expertMode,
+                                       options: [(false, "概览"), (true, "专家模式")], label: "查看模式")
+                        .help("专家模式可逐个勾选应用和关联文件")
                 }
                 WorkspaceRule()
-                AppDetail()
+                AppDetail().selectionReveal(store.focusedAppID)
                 BottomBar(tab: .applications)
             }
         }
@@ -4605,7 +4743,7 @@ struct AppDetail: View {
                 }
                 if let path {
                     Text((path.path as NSString).abbreviatingWithTildeInPath)
-                        .font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.inkTertiary)
+                        .font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
                         .lineLimit(1).truncationMode(.middle)
                 }
             }
@@ -4622,6 +4760,8 @@ struct HistoryPane: View {
         case all
         case session(UUID)
     }
+
+    private enum BadgeTone { case accent, success, caution, neutral }
 
     @State private var scope: Scope? = .all
     @EnvironmentObject var store: AppStore
@@ -4646,55 +4786,66 @@ struct HistoryPane: View {
 
     private let dateFormat = Date.FormatStyle(date: .abbreviated, time: .omitted).locale(Locale(identifier: "zh-Hans"))
     private let sessionFormat = Date.FormatStyle(date: .abbreviated, time: .standard).locale(Locale(identifier: "zh-Hans"))
+    private let timeFormat = Date.FormatStyle(date: .omitted, time: .standard).locale(Locale(identifier: "zh-Hans"))
 
     var body: some View {
         let groups = Dictionary(grouping: matching, by: \.session)
         let sessions = groups.values.sorted { $0[0].date > $1[0].date }
         let displayed = sessions.filter { scope == .all || scope == .session($0[0].session) }
+        let days = Dictionary(grouping: sessions) { Calendar.current.startOfDay(for: $0[0].date) }
         WorkspaceSplit {
             VStack(spacing: 0) {
                 PaneBar(title: "移除批次", count: sessions.count.formatted()) {
-                    Menu {
-                        Picker("日期", selection: $day) {
-                            Text("全部日期").tag(nil as Date?)
-                            ForEach(dates, id: \.self) { date in
-                                Text(date.formatted(dateFormat)).tag(Optional(date))
-                            }
-                        }
-                    } label: { Image(systemName: "calendar") }
-                    .menuStyle(.borderlessButton).controlSize(.small)
-                    .accessibilityLabel("按日期筛选").help(day?.formatted(dateFormat) ?? "全部日期")
+                    dateFilter
+                    manageMenu
                 }
                 WorkspaceRule()
                 if !sessions.isEmpty {
                     InventoryScroll(selection: scope) {
                         List(selection: $scope) {
-                            historyRow(title: "全部批次", count: matching.count, symbol: "clock", scope: .all)
-                            ForEach(sessions, id: \.[0].session) { entries in
-                                let first = entries[0]
-                                historyRow(title: first.date.formatted(sessionFormat), count: entries.count,
-                                           symbol: first.operation == .reset ? "arrow.counterclockwise" : "trash",
-                                           scope: .session(first.session))
-                                .contextMenu { historyMenu(for: first.date) }
+                            batchRow(title: "全部记录",
+                                     detail: "\(sessions.count.formatted()) 个批次 · \(humanSize(totalSize(matching)))",
+                                     symbol: "tray.full", scope: .all)
+                            ForEach(days.keys.sorted(by: >), id: \.self) { date in
+                                Section {
+                                    ForEach(days[date] ?? [], id: \.[0].session) { entries in
+                                        let first = entries[0]
+                                        batchRow(title: first.date.formatted(timeFormat),
+                                                 detail: "\(operationTitle(first)) · \(entries.count.formatted()) 项 · \(humanSize(totalSize(entries)))",
+                                                 symbol: operationSymbol(first), scope: .session(first.session))
+                                        .contextMenu { historyMenu(for: first.date) }
+                                    }
+                                } header: {
+                                    Text(dayTitle(date)).font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(Theme.inkTertiary)
+                                }
                             }
                         }
                         .listStyle(.inset).scrollContentBackground(.hidden)
                     }
+                } else {
+                    Spacer()
                 }
             }
         } inspector: {
-            VStack(spacing: 0) {
-                PaneBar(title: "移除记录", count: displayed.flatMap { $0 }.count.formatted()) {}
-                WorkspaceRule()
-                historyDetails(displayed)
-            }
+            historyDetails(displayed).selectionReveal(scope)
         }
         .onChange(of: sessions.map { $0[0].session }) { ids in
             if case .session(let id) = scope, !ids.contains(id) { scope = .all }
         }
-        .onChange(of: scope) { if $0 == nil { scope = .all } }
+        .onChange(of: scope) { newScope in
+            if newScope == nil { scope = .all; return }
+            let visible = Set(sessions.filter { newScope == .all || newScope == .session($0[0].session) }
+                .flatMap { $0 }.map(\.id))
+            store.selectedHistory.formIntersection(visible)
+        }
         .onChange(of: dates) { newDates in
             if let day, !newDates.contains(day) { self.day = nil }
+        }
+        // The Trash and permissions change outside Clero, so recheck whenever the page or the app comes back.
+        .onAppear { store.refreshHistoryStatuses() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            store.refreshHistoryStatuses()
         }
         .alert(clearDay == nil ? "清除所有历史记录" : "清除此日期的历史记录", isPresented: $confirmsClear) {
             Button("取消", role: .cancel) { }
@@ -4713,14 +4864,69 @@ struct HistoryPane: View {
         }
     }
 
-    private func historyRow(title: String, count: Int, symbol: String, scope option: Scope) -> some View {
-        HStack(spacing: 9) {
-            InspectorGlyph(symbol: symbol, size: 29)
-            Text(title).lineLimit(1)
-            Spacer(minLength: 4)
-            Text("\(count) 项").font(.caption).monospacedDigit().foregroundStyle(Theme.inkTertiary)
+    private var dateFilter: some View {
+        Menu {
+            Picker("日期", selection: $day) {
+                Text("全部日期").tag(nil as Date?)
+                if !dates.isEmpty { Divider() }
+                ForEach(dates, id: \.self) { date in
+                    Text(dayTitle(date)).tag(Optional(date))
+                }
+            }
+            .pickerStyle(.inline).labelsHidden()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "calendar")
+                Text(day.map(dayTitle) ?? "全部日期").lineLimit(1)
+            }
+            .font(.system(size: 12, weight: .medium))
         }
-        .padding(.vertical, 5)
+        .menuStyle(.borderlessButton).fixedSize()
+        .foregroundStyle(day == nil ? Theme.inkSecondary : Theme.accentText)
+        .accessibilityLabel("按日期筛选")
+    }
+
+    private var manageMenu: some View {
+        Menu { historyMenu(for: day) } label: { Image(systemName: "ellipsis.circle") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .disabled(!store.canClearHistory)
+            .accessibilityLabel("管理历史").help("管理历史")
+    }
+
+    private func dayTitle(_ date: Date) -> String {
+        if Calendar.current.isDateInToday(date) { return "今天" }
+        if Calendar.current.isDateInYesterday(date) { return "昨天" }
+        return date.formatted(dateFormat)
+    }
+
+    private func totalSize(_ entries: [RemovalEntry]) -> Int64 {
+        entries.reduce(Int64(0)) { total, entry in
+            let sum = total.addingReportingOverflow(entry.dockRemoval == nil ? max(0, entry.size) : 0)
+            return sum.overflow ? .max : sum.partialValue
+        }
+    }
+
+    private func operationTitle(_ entry: RemovalEntry) -> String {
+        if entry.operation == .reset { return "重置应用程序" }
+        return entry.permanent == true ? "永久删除" : "移到废纸篓"
+    }
+
+    private func operationSymbol(_ entry: RemovalEntry) -> String {
+        if entry.operation == .reset { return "arrow.counterclockwise" }
+        return entry.permanent == true ? "xmark.bin" : "trash"
+    }
+
+    private func batchRow(title: String, detail: String, symbol: String, scope option: Scope) -> some View {
+        HStack(spacing: 10) {
+            InspectorGlyph(symbol: symbol, size: 30)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13, weight: .medium)).monospacedDigit().lineLimit(1)
+                Text(detail).font(.system(size: 11)).monospacedDigit()
+                    .foregroundStyle(Theme.inkTertiary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 4)
         .tag(option)
         .id(option)
         .inventoryRow(selected: scope == option)
@@ -4729,11 +4935,44 @@ struct HistoryPane: View {
     private func historyDetails(_ sessions: [[RemovalEntry]]) -> some View {
         let entries = sessions.flatMap { $0 }
         let entryIDs = Set(entries.map(\.id))
-        let statuses = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, store.restoreStatus(for: $0)) })
+        let statuses = store.historyStatuses.filter { entryIDs.contains($0.key) }
         let available = RestorationPlan(entries: entries, statuses: statuses)
-        let selected = RestorationPlan(entries: entries.filter { store.selectedHistory.contains($0.id) }, statuses: statuses)
+        let accessDenied = statuses.values.contains(.trashAccessDenied)
+        let availableIDs = Set(available.ordered.map(\.id))
+        let chosen = entries.filter { store.selectedHistory.contains($0.id) && availableIDs.contains($0.id) }
+        let allChosen = !availableIDs.isEmpty && availableIDs.isSubset(of: store.selectedHistory)
+        let single = sessions.count == 1 && scope != .all
 
         return VStack(spacing: 0) {
+            PaneBar(title: single ? sessions[0][0].date.formatted(sessionFormat) : "全部记录",
+                    count: entries.count.formatted()) {
+                if !availableIDs.isEmpty {
+                    Button(allChosen ? "取消全选" : "全选可恢复项目 (\(availableIDs.count.formatted()))") {
+                        if allChosen { store.selectedHistory.subtract(availableIDs) }
+                        else { store.selectedHistory.formUnion(availableIDs) }
+                    }
+                    .buttonStyle(.borderless).font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.accentText)
+                }
+            }
+            WorkspaceRule()
+            if accessDenied && store.historyError == nil {
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.shield").foregroundStyle(Theme.cautionText).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Clero 无权访问废纸篓").font(.system(size: 12.5, weight: .semibold))
+                        Text("开启“完全磁盘访问权限”后，才能把这些项目恢复到原位置。")
+                            .font(.system(size: 11.5)).foregroundStyle(Theme.inkSecondary)
+                    }
+                    Spacer(minLength: 8)
+                    Button("检查权限", action: store.openDiskAccessSettings).buttonStyle(WorkspaceButtonStyle())
+                    Button { store.refreshHistoryStatuses() } label: { Image(systemName: "arrow.clockwise") }
+                        .buttonStyle(WorkspaceButtonStyle()).help("重新检查").accessibilityLabel("重新检查")
+                }
+                .padding(.horizontal, 15).padding(.vertical, 9)
+                .background(Theme.cautionSoft)
+                WorkspaceRule()
+            }
             if let error = store.historyError {
                 EmptyState(symbol: "exclamationmark.triangle", title: "无法读取移除历史",
                            message: "\(error)\n旧记录会保留在原文件夹中，文件名以 history-unreadable 开头。") {
@@ -4744,53 +4983,95 @@ struct HistoryPane: View {
                            title: store.removals.isEmpty ? "暂无移除记录" : "没有符合条件的记录",
                            message: store.removals.isEmpty ? "移到废纸篓的项目可以在这里恢复。" : "试试更改搜索词或日期。")
             } else {
-                List(selection: $store.selectedHistory) {
+                List {
                     ForEach(sessions, id: \.[0].session) { session in
                         Section {
                             ForEach(session) { entry in
-                                let status = statuses[entry.id] ?? .trashUnavailable
-                                historyEntry(entry, status: status, needsParent: available.dependencies[entry.id] != nil)
+                                historyEntry(entry, status: statuses[entry.id], selectable: availableIDs.contains(entry.id),
+                                             needsParent: available.dependencies[entry.id] != nil)
                             }
                         } header: {
-                            Text(session[0].date.formatted(sessionFormat) + (session[0].operation == .reset ? " · 重置应用程序" : ""))
-                                .contextMenu { historyMenu(for: session[0].date) }
+                            if !single {
+                                let first = session[0]
+                                HStack(spacing: 6) {
+                                    Text(first.date.formatted(sessionFormat)).monospacedDigit()
+                                    Text("· \(operationTitle(first)) · \(session.count.formatted()) 项")
+                                        .foregroundStyle(Theme.inkTertiary)
+                                }
+                                .font(.system(size: 11, weight: .semibold))
+                                .contextMenu { historyMenu(for: first.date) }
+                            }
                         }
                     }
                 }
                 .listStyle(.inset).scrollContentBackground(.hidden)
             }
             WorkspaceFooter {
-                Menu("管理历史") { historyMenu(for: day) }
-                    .fixedSize().disabled(!store.canClearHistory)
-                Button("选择可恢复项目") { store.selectedHistory = Set(available.ordered.map(\.id)) }
-                    .disabled(available.ordered.isEmpty)
-                Spacer(minLength: 4)
-                Button("恢复到原位置…") {
-                    store.selectedHistory.formIntersection(entryIDs)
+                if chosen.isEmpty {
+                    Text(availableIDs.isEmpty ? "没有可恢复的项目" : "勾选要恢复的项目")
+                        .font(.callout).foregroundStyle(Theme.inkTertiary)
+                } else {
+                    Text("已选 \(chosen.count.formatted()) 项 · \(humanSize(totalSize(chosen)))")
+                        .font(.callout.weight(.medium)).monospacedDigit()
+                }
+                Spacer(minLength: 8)
+                if !chosen.isEmpty {
+                    Button("取消选择") { store.selectedHistory.subtract(entryIDs) }
+                        .buttonStyle(WorkspaceButtonStyle())
+                }
+                Button {
+                    store.selectedHistory.formIntersection(availableIDs)
                     store.previewRestore()
+                } label: {
+                    Label(chosen.isEmpty ? "恢复到原位置…" : "恢复 \(chosen.count.formatted()) 项到原位置…",
+                          systemImage: "arrow.uturn.backward")
                 }
                 .buttonStyle(WorkspaceButtonStyle(prominent: true))
-                .disabled(selected.ordered.isEmpty)
+                .disabled(chosen.isEmpty)
             }
         }
     }
 
-    private func historyEntry(_ entry: RemovalEntry, status: RestoreStatus, needsParent: Bool) -> some View {
-        HStack(spacing: 9) {
+    private func historyEntry(_ entry: RemovalEntry, status: RestoreStatus?, selectable: Bool, needsParent: Bool) -> some View {
+        let checked = Binding(get: { store.selectedHistory.contains(entry.id) }, set: { on in
+            if on { store.selectedHistory.insert(entry.id) } else { store.selectedHistory.remove(entry.id) }
+        })
+        let badge = badge(for: status, needsParent: needsParent)
+        return HStack(spacing: 10) {
+            CheckBox(isOn: checked, label: "选择 " + entry.name, enabled: selectable)
+                .opacity(selectable ? 1 : 0).accessibilityHidden(!selectable)
+            entryIcon(entry, status: status)
             VStack(alignment: .leading, spacing: 3) {
-                Text(entry.name).lineLimit(1)
-                Text(entry.displayPath)
-                    .font(.caption).foregroundStyle(Theme.inkTertiary).lineLimit(1).truncationMode(.middle)
+                Text(entry.name).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                Text((entry.displayPath as NSString).abbreviatingWithTildeInPath)
+                    .font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
+                    .lineLimit(1).truncationMode(.middle)
             }
-            Spacer(minLength: 6)
-            if entry.dockRemoval == nil { Text(humanSize(entry.size)).font(.caption).monospacedDigit() }
-            Text(needsParent ? "需先恢复父文件夹" : status.rawValue).font(.caption)
-                .foregroundStyle(Theme.inkTertiary).frame(minWidth: 76, alignment: .trailing)
+            .layoutPriority(1)
+            Spacer(minLength: 8)
+            if entry.dockRemoval == nil {
+                Text(humanSize(entry.size)).font(.system(size: 11.5, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(Theme.inkSecondary).fixedSize()
+            }
+            Text(badge.text).font(.system(size: 11, weight: .medium)).lineLimit(1).fixedSize()
+                .foregroundStyle(badgeInk(badge.tone))
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(badgeWash(badge.tone), in: Capsule())
         }
-        .tag(entry.id)
-        .inventoryRow(selected: store.selectedHistory.contains(entry.id))
-        .padding(.vertical, 6)
+        .padding(.vertical, 5)
+        .contentShape(Rectangle())
+        .onTapGesture { if selectable { checked.wrappedValue.toggle() } }
+        .help(entry.searchPath)
+        .listRowBackground(
+            RoundedRectangle(cornerRadius: Theme.radius)
+                .fill(checked.wrappedValue && selectable ? Theme.accentSoft.opacity(0.6) : Color.clear)
+                .padding(.horizontal, 7)
+        )
         .contextMenu {
+            if selectable {
+                Button(checked.wrappedValue ? "取消选择" : "选择") { checked.wrappedValue.toggle() }
+                Divider()
+            }
             if status == .restored, entry.original != nil {
                 Button("在访达中显示已恢复的文件") { revealRestored(entry) }
             } else if let item = entry.trashed, item.isCurrent {
@@ -4804,6 +5085,54 @@ struct HistoryPane: View {
                     if staged.isCurrent { NSWorkspace.shared.activateFileViewerSelecting([staged.url]) }
                 }
             }
+        }
+    }
+
+    @ViewBuilder private func entryIcon(_ entry: RemovalEntry, status: RestoreStatus?) -> some View {
+        if entry.dockRemoval != nil {
+            InspectorGlyph(symbol: "dock.rectangle", size: 28)
+        } else {
+            Image(nsImage: fileIcon(entry, status: status)).resizable().frame(width: 28, height: 28)
+                .opacity(status == .ready || status == .restored ? 1 : 0.55)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func fileIcon(_ entry: RemovalEntry, status: RestoreStatus?) -> NSImage {
+        if status == .ready, let trashed = entry.trashed { return WorkspaceIcons.file(trashed.url) }
+        guard let original = entry.original else { return NSWorkspace.shared.icon(for: .data) }
+        if original.url.pathExtension.isEmpty {
+            return NSWorkspace.shared.icon(for: original.identity.isDirectory ? .folder : .data)
+        }
+        return NSWorkspace.shared.icon(for: UTType(filenameExtension: original.url.pathExtension) ?? .data)
+    }
+
+    private func badge(for status: RestoreStatus?, needsParent: Bool) -> (text: String, tone: BadgeTone) {
+        if needsParent { return ("需先恢复父文件夹", .caution) }
+        guard let status else { return ("检查中…", .neutral) }
+        switch status {
+        case .ready, .dockRemoved: return (status.rawValue, .accent)
+        case .restored: return (status.rawValue, .success)
+        case .permanentlyRemoved, .dockPresent: return (status.rawValue, .neutral)
+        default: return (status.rawValue, .caution)
+        }
+    }
+
+    private func badgeInk(_ tone: BadgeTone) -> Color {
+        switch tone {
+        case .accent: return Theme.accentSoftText
+        case .success: return Theme.success
+        case .caution: return Theme.cautionText
+        case .neutral: return Theme.inkTertiary
+        }
+    }
+
+    private func badgeWash(_ tone: BadgeTone) -> Color {
+        switch tone {
+        case .accent: return Theme.accentSoft
+        case .success: return Theme.successSoft
+        case .caution: return Theme.cautionSoft
+        case .neutral: return Theme.inset
         }
     }
 
@@ -4884,10 +5213,8 @@ struct BottomBar: View {
                         .disabled(!files.contains { !store.selectedDeps.contains($0.id) })
                     Button("清除当前来源选择") { store.setRemainsChecked(false, files: files) }
                         .disabled(!files.contains { store.selectedDeps.contains($0.id) })
-                } else {
-                    Button("全选") { store.selectAll() }
-                        .disabled(tab == .extensions && !store.extensionMatches.contains(where: store.canRemoveExtension))
-                    Button("取消全选") { store.deselectAll() }.disabled(count == 0)
+                } else if tab == .extensions && count == 0 {
+                    Text("在左侧勾选要移除的扩展").font(.system(size: 12)).foregroundStyle(Theme.inkTertiary)
                 }
                 if count > 0 {
                     Text(tab == .applications ? "涉及 \(count) 个应用" : "已选 \(count) 项")
@@ -5043,11 +5370,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var extensionReport: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        SlimScrollers.install()
         NSApp.setActivationPolicy(.regular)
         store.preferences.appearance.apply()
         NSApp.applicationIconImage = cleroBrandIcon
         installMainMenu()
-        let root = RootView().environmentObject(store)
+        let root = RootView().environmentObject(store).noFocusRing().buttonStyle(WorkspaceButtonStyle())
         let host = NSHostingView(rootView: root)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 738),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],

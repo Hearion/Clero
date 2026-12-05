@@ -82,7 +82,7 @@ struct OpenWithPane: View {
                 WorkspaceRule()
                 if let record = selected {
                     applicationList(record)
-                        .id(record.id)
+                        .id(record.id).selectionReveal(record.id)
                 } else {
                     EmptyState(symbol: "doc.badge.gearshape", title: "选择一种文件类型",
                                message: "可以打开它的应用程序会显示在这里。")

@@ -346,7 +346,7 @@ final class TrashAssistantDelegate: NSObject, NSApplicationDelegate {
         notice.contentView = NSHostingView(rootView: TrashAssistantNotice(
             offers: offers, handoffFailed: handoffFailed, handingOff: handingOff,
             dismiss: { [weak self] in self?.clearNotice() }, review: { [weak self] in self?.reviewOffers() }
-        ).frame(width: size.width, height: size.height))
+        ).frame(width: size.width, height: size.height).noFocusRing())
         guard !notice.isVisible else { return }
         let cursor = NSEvent.mouseLocation
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) }) ?? NSScreen.main {

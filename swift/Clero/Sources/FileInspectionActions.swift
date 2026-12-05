@@ -138,6 +138,7 @@ struct FileInspectionRow<AdditionalActions: View>: ViewModifier {
         } else {
             content
                 .focusable()
+                .noFocusRing()
                 .focused($focused)
                 .simultaneousGesture(TapGesture().onEnded { focused = true })
                 .background(FileInspectionKeys(focused: isActive && focused, handle: perform))

@@ -269,6 +269,7 @@ struct RemainsSection: Identifiable {
 }
 
 struct RemainsPane: View {
+    private static let modifiedFormat = Date.FormatStyle().year().month().day().locale(Locale(identifier: "zh-Hans"))
     @EnvironmentObject private var store: AppStore
     @State private var focusedGroup: String?
     @State private var collapsedSections = Set<String>()
@@ -304,7 +305,7 @@ struct RemainsPane: View {
                 PaneBar(title: "残留详情") {}
                 WorkspaceRule()
                 if let group = inspected {
-                    groupDetails(group)
+                    groupDetails(group).selectionReveal(group.id)
                 } else {
                     EmptyState(symbol: "tray", title: store.scanning ? "正在扫描残留文件" : "没有匹配的残留文件",
                                message: store.search.isEmpty ? "已卸载应用留下的文件会显示在这里。" : "换一个搜索词试试。")
@@ -347,7 +348,7 @@ struct RemainsPane: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(group.displayName).lineLimit(1)
                 if let date = group.modified {
-                    Text(date.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh-Hans"))))
+                    Text(date.formatted(Self.modifiedFormat))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -434,7 +435,7 @@ struct RemainsPane: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(file.name).lineLimit(1).truncationMode(.middle)
                 Text((file.path.path as NSString).abbreviatingWithTildeInPath)
-                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.inkTertiary)
+                    .font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
                     .lineLimit(1).truncationMode(.middle)
             }
             Spacer()

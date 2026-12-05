@@ -105,7 +105,7 @@ private struct DirectoryEntryRow: View {
                 Text(entry.name).font(.system(size: 12)).foregroundStyle(Theme.inkPrimary)
                 if showsPath {
                     Text((entry.url.path as NSString).abbreviatingWithTildeInPath)
-                        .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Theme.inkTertiary)
+                        .font(.system(size: 10.5)).foregroundStyle(Theme.inkTertiary)
                 }
             }
             .lineLimit(1)

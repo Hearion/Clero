@@ -160,6 +160,19 @@ struct OrganizerPreferences: Codable, Equatable {
         }
     }
 
+    /// Same answer as `mayRemove`, for drawing rows: the symlink resolution behind it is remembered for a few
+    /// seconds so a list does not stat every path on every render. Removal itself always calls `mayRemove`.
+    func mayRemoveCached(_ url: URL) -> Bool {
+        let rules = exclusions(in: .applications)
+        guard !rules.isEmpty else { return true }
+        let path = Self.displayRemovalPaths.value(for: url.path) { Self.removalPath(url) }
+        return !rules.contains { rule in
+            rule.contains(path) || rule.path.hasPrefix(path + "/")
+        }
+    }
+
+    private static let displayRemovalPaths = ExpiringPathCache(lifetime: 3)
+
     mutating func addLocations(_ urls: [URL]) {
         let builtIn = OrganizerScanLocations.builtIn.map(OrganizerScanLocations.expand)
         for url in urls where (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
@@ -210,5 +223,30 @@ enum OrganizerScanLocations {
 
     static func expand(_ path: String) -> String {
         OrganizerPreferences.canonical(URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
+    }
+}
+
+/// A small thread-safe memo of resolved paths that forgets entries after `lifetime` seconds.
+final class ExpiringPathCache: @unchecked Sendable {
+    private let lifetime: TimeInterval
+    private let lock = NSLock()
+    private var entries: [String: (value: String, stored: Date)] = [:]
+
+    init(lifetime: TimeInterval) { self.lifetime = lifetime }
+
+    func value(for key: String, compute: () -> String) -> String {
+        let now = Date()
+        lock.lock()
+        if let entry = entries[key], now.timeIntervalSince(entry.stored) < lifetime {
+            lock.unlock()
+            return entry.value
+        }
+        lock.unlock()
+        let value = compute()
+        lock.lock()
+        if entries.count > 4096 { entries.removeAll(keepingCapacity: true) }
+        entries[key] = (value, now)
+        lock.unlock()
+        return value
     }
 }

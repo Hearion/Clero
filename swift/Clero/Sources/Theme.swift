@@ -11,6 +11,8 @@ enum Theme {
     static let toolbar = canvas
     static let detailWash = Color(nsColor: dynamic(light: 0xEBF2FF, dark: 0x2C3D60))
     static let inset = Color(nsColor: dynamic(light: 0xEAF0FB, dark: 0x2B3852))
+    static let cardShadow = Color(nsColor: dynamic(light: 0x1B3266, dark: 0x000000, alpha: 0.08))
+    static let cardEdge = Color(nsColor: dynamic(light: 0xDCE4F4, dark: 0x33425F))
     static let hairline = Color(nsColor: dynamic(light: 0xDBE3F2, dark: 0x384866))
     static let controlBorder = Color(nsColor: dynamic(light: 0x7283A5, dark: 0x8299C3))
 
@@ -32,6 +34,7 @@ enum Theme {
     static let cautionText = Color(nsColor: dynamic(light: 0x765013, dark: 0xF1CA8B))
     static let cautionSoft = Color(nsColor: dynamic(light: 0xFBF1DF, dark: 0x382D21))
     static let success = Color(nsColor: dynamic(light: 0x27604B, dark: 0x9AD7BB))
+    static let successSoft = Color(nsColor: dynamic(light: 0xE4F3EB, dark: 0x1F3B31))
 
     /// What an app's space is made of, in the order the bar draws it.
     enum Storage: CaseIterable {
@@ -154,9 +157,9 @@ struct NoticeBanner<Actions: View>: View {
             Text(text).font(.system(size: 12)).foregroundStyle(caution ? Theme.cautionText : Theme.accentSoftText)
                 .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 12)
-            actions.controlSize(.small)
+            actions.buttonStyle(ChipButtonStyle())
         }
-        .padding(.horizontal, Theme.gutter).padding(.vertical, 5).frame(minHeight: 34)
+        .padding(.horizontal, Theme.gutter).padding(.vertical, 5).frame(minHeight: 36)
         .background(caution ? Theme.cautionSoft : Theme.accentSoft)
         .overlay(alignment: .bottom) { Theme.hairline.frame(height: 0.5) }
     }
@@ -247,23 +250,40 @@ struct SidebarItem: View {
     let selected: Bool
     var badge: Int = 0
     var drawsSelection = true
+    var tint: Color? = nil
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 9) {
-                Image(systemName: symbol).font(.system(size: 14, weight: .medium)).frame(width: 19)
-                    .foregroundStyle(selected ? Theme.accentText : Theme.inkSecondary)
-                    .accessibilityHidden(true)
+            HStack(spacing: 10) {
+                if let tint {
+                    Image(systemName: symbol).font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 24, height: 24)
+                        .background {
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(LinearGradient(colors: [tint.opacity(0.82), tint],
+                                                     startPoint: .top, endPoint: .bottom))
+                                .shadow(color: tint.opacity(selected ? 0.35 : 0), radius: 4, y: 2)
+                        }
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: symbol).font(.system(size: 14, weight: .medium)).frame(width: 19)
+                        .foregroundStyle(selected ? Theme.accentText : Theme.inkSecondary)
+                        .accessibilityHidden(true)
+                }
                 Text(title).font(.system(size: 13, weight: selected ? .semibold : .medium))
                 Spacer(minLength: 4)
                 if badge > 0 {
-                    Text(badge.formatted()).font(.caption.monospacedDigit()).foregroundStyle(Theme.inkTertiary)
+                    Text(badge.formatted()).font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(selected ? .white : Theme.inkSecondary)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(selected ? (tint ?? Theme.accent) : Theme.inset, in: Capsule())
                 }
             }
-            .foregroundStyle(selected ? Theme.accentSoftText : Theme.inkPrimary)
-            .padding(.horizontal, 10).frame(height: 34)
+            .foregroundStyle(tint != nil ? Theme.inkPrimary : (selected ? Theme.accentSoftText : Theme.inkPrimary))
+            .padding(.horizontal, tint != nil ? 7 : 10).frame(height: tint != nil ? 38 : 34)
             .background {
                 RoundedRectangle(cornerRadius: Theme.radius)
                     .fill(selected && drawsSelection ? Theme.accentSoft
@@ -354,7 +374,7 @@ struct DestructiveButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
-            .padding(.horizontal, 14).frame(height: 34)
+            .padding(.horizontal, 16).frame(minWidth: 76).frame(height: 34)
             .background(Theme.destructive.opacity(configuration.isPressed ? 0.8 : 1), in: Capsule())
             .opacity(enabled ? 1 : 0.55)
             .contentShape(Rectangle())
@@ -365,16 +385,10 @@ struct DestructiveButtonStyle: ButtonStyle {
 struct Skeleton: View {
     var width: CGFloat = 44
     var height: CGFloat = 8
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dim = false
 
+    // Static on purpose: hundreds of rows each running a repeating animation kept the list redrawing during scans.
     var body: some View {
-        Capsule().fill(Color.primary.opacity(0.12)).frame(width: width, height: height)
-            .opacity(dim ? 0.45 : 0.9)
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) { dim = true }
-            }
+        Capsule().fill(Color.primary.opacity(0.10)).frame(width: width, height: height)
             .accessibilityLabel("正在计算")
     }
 }
@@ -546,6 +560,9 @@ private struct TableHighlightRemover: NSViewRepresentable {
             while let current = view {
                 if let table = current as? NSTableView {
                     table.selectionHighlightStyle = .none
+                    // Keyboard focus already shows as the soft row highlight; the system ring adds a hard blue frame.
+                    table.focusRingType = .none
+                    table.enclosingScrollView?.focusRingType = .none
                     return
                 }
                 view = current.superview
@@ -558,12 +575,51 @@ private struct TableHighlightRemover: NSViewRepresentable {
 }
 
 extension View {
+    /// Hides the system keyboard focus ring. Rows and controls show focus through their own highlight instead.
+    @ViewBuilder func noFocusRing() -> some View {
+        if #available(macOS 14.0, *) { focusEffectDisabled() } else { self }
+    }
+
     func inventoryRow(selected: Bool) -> some View {
         background(TableHighlightRemover().frame(width: 0, height: 0))
-            .listRowBackground(
-                RoundedRectangle(cornerRadius: Theme.radius)
-                    .fill(selected ? Theme.accentSoft : Color.clear)
-                    .padding(.horizontal, 7)
-            )
+            .listRowBackground(RowSelectionHighlight(selected: selected))
+    }
+}
+
+/// The soft highlight behind a selected list row. It grows in from the row's centre, and the row
+/// that loses the selection fades out at the same time, so moving through a list feels continuous.
+struct RowSelectionHighlight: View {
+    let selected: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
+            .fill(Theme.accentSoft)
+            .overlay(alignment: .leading) {
+                Capsule().fill(Theme.accent)
+                    .frame(width: 3, height: selected ? 20 : 4)
+                    .padding(.leading, 3)
+            }
+            .opacity(selected ? 1 : 0)
+            .scaleEffect(x: selected ? 1 : 0.94, y: selected ? 1 : 0.8)
+            .padding(.horizontal, 7)
+            .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.82), value: selected)
+    }
+}
+
+/// Small white capsule for actions inside banners and inline strips.
+struct ChipButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(Theme.inkPrimary)
+            .lineLimit(1)
+            .padding(.horizontal, 11).frame(height: 24)
+            .background(Theme.canvas.opacity(configuration.isPressed ? 0.7 : 1), in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+            .opacity(enabled ? 1 : 0.5)
+            .contentShape(Capsule())
     }
 }

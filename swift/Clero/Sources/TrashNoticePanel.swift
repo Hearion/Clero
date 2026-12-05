@@ -13,7 +13,7 @@ final class TrashNoticePanel: NSPanel {
         becomesKeyOnlyIfNeeded = true
         hidesOnDeactivate = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        contentView = NSHostingView(rootView: TrashNoticeView(store: store, review: review))
+        contentView = NSHostingView(rootView: TrashNoticeView(store: store, review: review).noFocusRing())
     }
 
     func present() {

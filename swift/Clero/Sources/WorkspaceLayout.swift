@@ -10,7 +10,7 @@ enum WorkspaceIcons {
         let key = url as NSURL
         if let icon = files.object(forKey: key) { return icon }
         let icon = NSWorkspace.shared.icon(forFile: url.path)
-        files.countLimit = 256
+        files.countLimit = 2048
         files.setObject(icon, forKey: key)
         return icon
     }
@@ -110,7 +110,11 @@ struct SidebarSelectionTrack: NSViewRepresentable {
         override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)
             indicator.wantsLayer = true
-            indicator.layer?.cornerRadius = Theme.radius
+            indicator.layer?.cornerRadius = 10
+            indicator.layer?.cornerCurve = .continuous
+            indicator.layer?.shadowOpacity = 1
+            indicator.layer?.shadowRadius = 5
+            indicator.layer?.shadowOffset = CGSize(width: 0, height: -1.5)
             indicator.isHidden = true
             addSubview(indicator)
         }
@@ -149,30 +153,94 @@ struct SidebarSelectionTrack: NSViewRepresentable {
 
         private func updateColor() {
             effectiveAppearance.performAsCurrentDrawingAppearance {
-                indicator.layer?.backgroundColor = NSColor(Theme.navigationSelection).cgColor
+                indicator.layer?.backgroundColor = NSColor(Theme.canvas).cgColor
+                indicator.layer?.shadowColor = NSColor(Theme.cardShadow).cgColor
             }
         }
     }
 }
 
+/// Replays a short fade-and-rise whenever `value` changes, so switching items in a list visibly
+/// hands over to the new details instead of swapping them in place.
+struct SelectionReveal<Value: Equatable>: ViewModifier {
+    let value: Value
+    @State private var shown = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(shown ? 1 : 0.15)
+            .offset(y: shown ? 0 : 8)
+            .onChange(of: value) { _ in
+                guard !reduceMotion else { return }
+                var instant = Transaction()
+                instant.disablesAnimations = true
+                withTransaction(instant) { shown = false }
+                DispatchQueue.main.async {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.9)) { shown = true }
+                }
+            }
+    }
+}
+
+extension View {
+    func selectionReveal<Value: Equatable>(_ value: Value) -> some View { modifier(SelectionReveal(value: value)) }
+}
+
+/// Clero always uses the thin overlay scroll bars that appear while scrolling, even when the Mac is set to
+/// show the wide classic ones, so the floating cards are not cut by a heavy track.
+enum SlimScrollers {
+    static func install() {
+        guard let original = class_getClassMethod(NSScroller.self, #selector(getter: NSScroller.preferredScrollerStyle)),
+              let replacement = class_getClassMethod(NSScroller.self, #selector(NSScroller.cleroPreferredScrollerStyle))
+        else { return }
+        method_exchangeImplementations(original, replacement)
+    }
+}
+
+extension NSScroller {
+    @objc class func cleroPreferredScrollerStyle() -> NSScroller.Style { .overlay }
+}
+
+/// A page body as two floating cards: the list on the left, details on the right.
 struct WorkspaceSplit<Inventory: View, Inspector: View>: View {
     @ViewBuilder var inventory: Inventory
     @ViewBuilder var inspector: Inspector
 
     var body: some View {
         GeometryReader { workspace in
-            let listWidth = min(360, max(290, workspace.size.width * 0.365))
-            HSplitView {
+            let listWidth = min(380, max(290, workspace.size.width * 0.37))
+            HStack(spacing: 10) {
                 inventory
-                    .frame(minWidth: listWidth, maxWidth: 530, maxHeight: .infinity, alignment: .top)
-                    .background(Theme.surface)
+                    .frame(width: listWidth)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .workspaceCard()
                 inspector
-                    .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .background(Theme.canvas)
+                    .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .workspaceCard()
                     .layoutPriority(1)
             }
         }
     }
+}
+
+/// White rounded panel floating on the window background with a soft shadow.
+struct WorkspaceCard: ViewModifier {
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.workspaceRadius, style: .continuous)
+        content
+            .clipShape(shape)
+            .background {
+                shape.fill(Theme.canvas)
+                    .shadow(color: Theme.cardShadow, radius: 12, y: 4)
+                    .shadow(color: Theme.cardShadow, radius: 1.5, y: 0.5)
+            }
+            .overlay(shape.strokeBorder(Theme.cardEdge, lineWidth: 1).allowsHitTesting(false))
+    }
+}
+
+extension View {
+    func workspaceCard() -> some View { modifier(WorkspaceCard()) }
 }
 
 struct InventoryScroll<Selection: Hashable, Content: View>: View {
@@ -270,18 +338,60 @@ struct WorkspaceIconButton: View {
 struct WorkspaceButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
     var prominent = false
+    /// Dialog footers use the larger size so every button in a sheet shares one height.
+    var large = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 12, weight: .semibold))
+            .font(.system(size: large ? 13 : 12, weight: large ? .medium : .semibold))
             .lineLimit(1)
-            .padding(.horizontal, prominent ? 14 : 10)
-            .frame(minWidth: 32, minHeight: 32)
+            .padding(.horizontal, large ? 16 : prominent ? 14 : 10)
+            .frame(minWidth: large ? 76 : 32, minHeight: large ? 34 : 32)
             .foregroundStyle(prominent ? Theme.onAccent : Theme.inkPrimary)
             .background(prominent ? Theme.accent : Theme.canvas, in: Capsule())
             .overlay(Capsule()
                 .strokeBorder(prominent ? Color.clear : Theme.hairline, lineWidth: 1))
             .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.48)
             .contentShape(Rectangle())
+    }
+}
+
+/// A compact two-or-more option switch drawn in the workspace style instead of the system segmented control.
+struct WorkspaceSegmented<Value: Hashable>: View {
+    @Binding var selection: Value
+    let options: [(Value, String)]
+    let label: String
+    @Namespace private var thumb
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.0) { value, title in
+                let selected = value == selection
+                Button {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.86)) { selection = value }
+                } label: {
+                    Text(title)
+                        .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? Theme.accentText : Theme.inkSecondary)
+                        .padding(.horizontal, 12).frame(height: 24)
+                        .background {
+                            if selected {
+                                Capsule().fill(Theme.canvas)
+                                    .shadow(color: .black.opacity(0.10), radius: 1.5, y: 1)
+                                    .matchedGeometryEffect(id: "thumb", in: thumb)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+            }
+        }
+        .padding(3)
+        .background(Theme.inset, in: Capsule())
+        .fixedSize()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(label)
     }
 }

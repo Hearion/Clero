@@ -38,6 +38,8 @@ struct PreferencesView: View {
     }
 
     @EnvironmentObject private var store: AppStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var sidebarSelection
     @State private var locationSelection = Set<String>()
     @State private var exclusionSelection = Set<ExclusionSelection>()
     @State private var scope: OrganizerExclusionScope = .applications
@@ -45,25 +47,31 @@ struct PreferencesView: View {
     @State private var assistantStatus: SMAppService.Status?
     @State private var assistantError: String?
 
+    @State private var showsAutomaticFolders = false
+
     var body: some View {
         HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 2) {
-                Label("设置", systemImage: "gearshape")
-                    .font(.system(size: 18, weight: .semibold)).foregroundStyle(Theme.inkPrimary)
-                    .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 12)
-                    .accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 9) {
+                    Image(nsImage: cleroBrandIcon).resizable().frame(width: 26, height: 26).accessibilityHidden(true)
+                    Text("设置").font(.system(size: 17, weight: .semibold)).foregroundStyle(Theme.inkPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                }
+                .padding(.horizontal, 8).padding(.top, 10).padding(.bottom, 14)
                 ForEach(PreferencesSection.allCases, id: \.self) { section in
-                    SidebarItem(title: section.title, symbol: section.symbol,
-                                selected: store.preferencesSection == section) {
-                        store.preferencesSection = section
+                    PreferencesSidebarItem(section: section, selected: store.preferencesSection == section,
+                                           namespace: sidebarSelection) {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.86)) {
+                            store.preferencesSection = section
+                        }
                     }
                 }
                 Spacer()
             }
             .padding(12)
-            .frame(width: Theme.navigationWidth)
+            .frame(width: 196)
             .background(Theme.navigation)
-            Divider()
+            Theme.hairline.frame(width: 1).accessibilityHidden(true)
             VStack(spacing: 0) {
                 Group {
                     switch store.preferencesSection {
@@ -72,22 +80,30 @@ struct PreferencesView: View {
                     case .exclusions: exclusions
                     case .removal: removal
                     case .helper: helper
-                    case .diskAccess: page("磁盘访问权限") { DiskAccessSettings() }
+                    case .diskAccess: page("磁盘访问权限", "Clero 需要读取受保护的文件夹，才能找全关联文件和废纸篓中的项目。") {
+                        DiskAccessSettings()
+                    }
                     case .advanced: advanced
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                WorkspaceFooter {
-                    Spacer()
-                    Button("完成") { store.showPreferences = false }
-                        .buttonStyle(WorkspaceButtonStyle(prominent: true))
-                        .keyboardShortcut(.defaultAction)
+                .selectionReveal(store.preferencesSection)
+                VStack(spacing: 0) {
+                    WorkspaceRule()
+                    HStack {
+                        Spacer()
+                        Button("完成") { store.showPreferences = false }
+                            .buttonStyle(WorkspaceButtonStyle(prominent: true, large: true))
+                            .keyboardShortcut(.defaultAction)
+                    }
+                    .padding(.horizontal, 22).padding(.vertical, 12)
                 }
+                .background(Theme.surface)
             }
-            .background(Theme.canvas)
+            .background(Theme.surface)
         }
         .foregroundStyle(Theme.inkPrimary)
-        .frame(width: 780, height: 520)
+        .frame(width: 800, height: 560)
         .alert("重置应用程序设置？", isPresented: $showReset) {
             Button("重置设置", role: .destructive) {
                 store.resetPreferences()
@@ -100,74 +116,92 @@ struct PreferencesView: View {
         }
     }
 
-    /// A scrolling settings page with its title.
-    private func page<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+    /// A scrolling settings page with its title and a one-line explanation.
+    private func page<Content: View>(_ title: String, _ detail: String? = nil,
+                                     @ViewBuilder content: () -> Content) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(title).font(Theme.pageTitle).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.system(size: 22, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                    if let detail {
+                        Text(detail).font(.system(size: 12.5)).foregroundStyle(Theme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 content()
             }
-            .padding(Theme.inspectorPadding).frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 26).padding(.top, 24).padding(.bottom, 26)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-    }
-
-    /// A settings page whose list fills the remaining height.
-    private func listPage<Content: View>(_ title: String, _ detail: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(Theme.pageTitle).accessibilityAddTraits(.isHeader)
-                Text(detail).font(.callout).foregroundStyle(.secondary)
-            }
-            content()
-        }
-        .padding(Theme.inspectorPadding)
     }
 
     private var general: some View {
-        page("通用") {
-            VStack(alignment: .leading, spacing: 12) {
-                SettingToggle(title: "显示系统应用程序", detail: "在应用列表中包含 macOS 自带的应用。它们不能被移除。",
-                              isOn: $store.preferences.showSystemApps)
-                Divider()
-                SettingToggle(title: "专家模式", detail: "逐个勾选应用本体和关联文件，可一次移除多个应用。",
-                              isOn: $store.preferences.expertMode)
-            }.card()
+        page("通用", "决定应用列表里显示什么，以及默认怎样选择要移除的内容。") {
+            SettingsGroup(title: "应用列表") {
+                SettingsToggleRow(symbol: "macwindow", title: "显示系统应用程序",
+                                  detail: "在应用列表中包含 macOS 自带的应用。它们不能被移除。",
+                                  isOn: $store.preferences.showSystemApps)
+                SettingsDivider()
+                SettingsToggleRow(symbol: "checklist", title: "专家模式",
+                                  detail: "逐个勾选应用本体和关联文件，可一次移除多个应用。",
+                                  isOn: $store.preferences.expertMode)
+            }
         }
     }
 
     private var locations: some View {
-        listPage("扫描位置", "Clero 在这些文件夹中查找应用程序和扩展。") {
-            SettingToggle(title: "扫描系统文件夹", detail: "包含所有用户共用的插件目录，并扫描启动卷上的安装文件。",
-                          isOn: $store.preferences.searchesSystemFolders).card(padding: 12)
-            List(selection: $locationSelection) {
-                Section("默认位置") {
-                    ForEach(OrganizerScanLocations.builtIn, id: \.self) { path in
-                        Label(path, systemImage: "folder")
-                    }
+        let custom = store.preferences.locations
+        let automatic = OrganizerScanLocations.applicationIndexRoots.map { ($0, "Spotlight") }
+            + OrganizerScanLocations.automaticAppRoots.map { ($0, "系统") }
+        return page("扫描位置", "Clero 在这些文件夹中查找应用程序和扩展。") {
+            SettingsGroup {
+                SettingsToggleRow(symbol: "internaldrive", title: "扫描系统文件夹",
+                                  detail: "包含所有用户共用的插件目录，并扫描启动卷上的安装文件。",
+                                  isOn: $store.preferences.searchesSystemFolders)
+            }
+            SettingsGroup(title: "应用程序文件夹") {
+                Button { chooseLocations() } label: { Label("添加文件夹…", systemImage: "plus") }
+                    .buttonStyle(.borderless).font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.accentText)
+            } content: {
+                ForEach(OrganizerScanLocations.builtIn, id: \.self) { path in
+                    SettingsPathRow(path: path) { SettingsTag(text: "默认") }
+                    SettingsDivider(inset: 49)
                 }
-                if !store.preferences.locations.isEmpty {
-                    Section("自选文件夹") {
-                        ForEach(store.preferences.locations, id: \.self) { path in
-                            Label(path, systemImage: "folder.badge.plus").tag(path)
+                ForEach(custom, id: \.self) { path in
+                    SettingsPathRow(path: path) {
+                        SettingsRemoveButton(label: "移除 \((path as NSString).abbreviatingWithTildeInPath)") {
+                            store.preferences.locations.removeAll { $0 == path }
                         }
                     }
+                    SettingsDivider(inset: 49)
                 }
-                DisclosureGroup("自动包含的文件夹") {
-                    ForEach(OrganizerScanLocations.indexedFolders + OrganizerScanLocations.automaticAppRoots, id: \.self) { path in
-                        Text(path).foregroundStyle(.secondary)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { showsAutomaticFolders.toggle() }
+                } label: {
+                    HStack(spacing: 11) {
+                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                            .rotationEffect(.degrees(showsAutomaticFolders ? 90 : 0))
+                            .foregroundStyle(Theme.inkTertiary).frame(width: 24)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("自动包含的位置").font(.system(size: 12.5, weight: .medium))
+                            Text("Spotlight 索引和系统目录中的应用会自动纳入，无需手动添加。")
+                                .font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
+                        }
+                        Spacer(minLength: 8)
+                        SettingsTag(text: "\(automatic.count) 处")
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(showsAutomaticFolders ? "已展开" : "已折叠")
+                if showsAutomaticFolders {
+                    ForEach(automatic, id: \.0) { path, source in
+                        SettingsDivider(inset: 49)
+                        SettingsPathRow(path: path, dimmed: true) { SettingsTag(text: source) }
                     }
                 }
-            }
-            .listStyle(.inset)
-            .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
-            HStack {
-                Button { chooseLocations() } label: { Label("添加文件夹…", systemImage: "plus") }
-                Button("移除所选") {
-                    store.preferences.locations.removeAll { locationSelection.contains($0) }
-                    locationSelection.removeAll()
-                }
-                .disabled(!store.preferences.locations.contains(where: locationSelection.contains))
             }
         }
     }
@@ -175,109 +209,146 @@ struct PreferencesView: View {
     private var exclusions: some View {
         let rules = store.preferences.exclusions(in: scope)
         let remains = scope == .applications ? store.preferences.remainsExclusions : []
-        let rows = Set(rules.map { ExclusionSelection.path($0.id) } + remains.map { ExclusionSelection.remains($0.id) })
-        return listPage("排除列表", "这里的应用和文件不会出现在列表中，也不会被移除。") {
-            List(selection: $exclusionSelection) {
-                ForEach(rules) { item in
-                    Label((item.path as NSString).abbreviatingWithTildeInPath, systemImage: item.directory ? "folder" : "doc")
-                        .help(item.path).tag(ExclusionSelection.path(item.id))
+        return page("排除列表", "这里的应用和文件不会出现在列表中，也不会被移除。") {
+            SettingsGroup(title: "应用和文件") {
+                Button { chooseExclusions() } label: { Label("添加…", systemImage: "plus") }
+                    .buttonStyle(.borderless).font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.accentText)
+            } content: {
+                if rules.isEmpty {
+                    emptyRow("还没有排除项", "在应用或文件上右键选择“添加到排除列表”，或点右上角添加。")
                 }
-                if !remains.isEmpty {
-                    Section("残留文件") {
-                        ForEach(remains) { item in
-                            Label(item.name, systemImage: "doc.on.doc").tag(ExclusionSelection.remains(item.id))
+                ForEach(rules) { item in
+                    SettingsPathRow(path: item.path) {
+                        SettingsRemoveButton(label: "不再排除 \((item.path as NSString).lastPathComponent)") {
+                            store.preferences.exclusions.removeAll { $0.id == item.id }
                         }
                     }
+                    if item.id != rules.last?.id { SettingsDivider(inset: 49) }
                 }
             }
-            .listStyle(.inset)
-            .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
-            .overlay {
-                if rows.isEmpty {
-                    EmptyState(symbol: "eye.slash", title: "没有排除项", message: "添加后，Clero 会跳过这些项目。")
-                }
-            }
-            HStack {
-                Button { chooseExclusions() } label: { Label("添加…", systemImage: "plus") }
-                Button("移除所选") {
-                    var preferences = store.preferences
-                    preferences.exclusions.removeAll { $0.scope == scope && exclusionSelection.contains(.path($0.id)) }
-                    if scope == .applications {
-                        preferences.remainsExclusions.removeAll { exclusionSelection.contains(.remains($0.id)) }
+            if !remains.isEmpty {
+                SettingsGroup(title: "残留文件来源") {
+                    ForEach(remains) { item in
+                        SettingsRow(symbol: "doc.on.doc", title: item.name) {
+                            SettingsRemoveButton(label: "不再排除 \(item.name)") {
+                                store.preferences.remainsExclusions.removeAll { $0.id == item.id }
+                            }
+                        }
+                        if item.id != remains.last?.id { SettingsDivider() }
                     }
-                    store.preferences = preferences
-                    exclusionSelection.removeAll()
-                }.disabled(rows.isDisjoint(with: exclusionSelection))
-                Spacer()
-                Button("全选") { exclusionSelection = rows }.disabled(rows.isEmpty)
-                Button("取消全选") { exclusionSelection.removeAll() }.disabled(exclusionSelection.isEmpty)
+                }
             }
         }
     }
 
+    private func emptyRow(_ title: String, _ detail: String) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: "eye.slash").font(.system(size: 20)).foregroundStyle(Theme.inkTertiary)
+            Text(title).font(.system(size: 13, weight: .medium))
+            Text(detail).font(.system(size: 11.5)).foregroundStyle(Theme.inkTertiary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 26).padding(.horizontal, 20)
+    }
+
     private var removal: some View {
-        page("移除") {
-            VStack(alignment: .leading, spacing: 8) {
-                Picker("移除方式", selection: $store.preferences.removal) {
-                    ForEach(OrganizerRemoval.allCases) { Text($0.rawValue).tag($0) }
+        page("移除", "选择移除后的去处，以及移除前后的提示。") {
+            SettingsGroup(title: "移除方式",
+                          footnote: store.preferences.removal == .trash ? "移到废纸篓的项目可以在「移除历史」中恢复。"
+                            : "永久删除后无法恢复，请谨慎使用。") {
+                ForEach(OrganizerRemoval.allCases) { option in
+                    let selected = store.preferences.removal == option
+                    let permanent = option == .permanent
+                    Button { store.preferences.removal = option } label: {
+                        SettingsRow(symbol: permanent ? "xmark.bin" : "trash",
+                                    title: option.rawValue,
+                                    detail: permanent ? "跳过废纸篓，直接删除文件。" : "像在访达中删除一样，可随时取回。",
+                                    tint: permanent ? Theme.destructiveText : Theme.accentText,
+                                    wash: permanent ? Theme.destructiveSoft : Theme.accentSoft) {
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 17))
+                                .foregroundStyle(selected ? Theme.accent : Theme.controlBorder.opacity(0.6))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+                    if option != OrganizerRemoval.allCases.last { SettingsDivider() }
                 }
-                .pickerStyle(.radioGroup)
-                Text("移到废纸篓的项目可以在「移除历史」中恢复。").font(.caption).foregroundStyle(.secondary)
-            }.card()
-            VStack(alignment: .leading, spacing: 12) {
-                SettingToggle(title: "提醒我清理未使用的应用程序", detail: "在应用列表上方提示长期未打开的应用。",
-                              isOn: $store.preferences.remindUnused)
-                Divider()
-                SettingToggle(title: "成功移除后显示详细摘要", isOn: $store.preferences.showRemovalSummary)
-            }.card()
+            }
+            SettingsGroup(title: "提示") {
+                SettingsToggleRow(symbol: "clock.badge.exclamationmark", title: "提醒我清理未使用的应用程序",
+                                  detail: "在应用列表上方提示长期未打开的应用。",
+                                  isOn: $store.preferences.remindUnused)
+                SettingsDivider()
+                SettingsToggleRow(symbol: "list.bullet.clipboard", title: "成功移除后显示详细摘要",
+                                  detail: "关闭后，全部成功时会直接收起移除窗口。",
+                                  isOn: $store.preferences.showRemovalSummary)
+            }
         }
     }
 
     private var helper: some View {
-        page("提醒与助手") {
-            VStack(alignment: .leading, spacing: 12) {
-                SettingToggle(title: "在菜单栏显示 Clero",
-                              detail: "菜单栏可打开应用程序和启动项。关闭主窗口后，菜单栏仍可使用。",
-                              isOn: $store.preferences.showMenuBar)
-                Divider()
-                SettingToggle(title: "应用移到废纸篓时提醒检查关联文件",
-                              detail: "Clero 运行时检查当前用户的废纸篓，包括已挂载的本地可写磁盘。",
-                              isOn: $store.preferences.watchesTrash)
+        page("提醒与助手", "应用被拖进废纸篓时，提醒你检查它留下的文件。") {
+            SettingsGroup(title: "提醒") {
+                SettingsToggleRow(symbol: "menubar.rectangle", title: "在菜单栏显示 Clero",
+                                  detail: "菜单栏可打开应用程序和启动项。关闭主窗口后，菜单栏仍可使用。",
+                                  isOn: $store.preferences.showMenuBar)
+                SettingsDivider()
+                SettingsToggleRow(symbol: "trash.circle", title: "应用移到废纸篓时提醒检查关联文件",
+                                  detail: "Clero 运行时检查当前用户的废纸篓，包括已挂载的本地可写磁盘。",
+                                  isOn: $store.preferences.watchesTrash)
                 if store.trashWatchingUnavailable {
+                    SettingsDivider()
                     Label("部分废纸篓无法读取。请检查磁盘访问权限。", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption).foregroundStyle(Theme.caution)
+                        .font(.system(size: 11.5)).foregroundStyle(Theme.cautionText)
+                        .padding(.horizontal, 14).padding(.vertical, 10)
                 }
-            }.card()
-            backgroundAssistant.card()
+            }
+            SettingsGroup(title: "后台助手") { backgroundAssistant }
         }
     }
 
     private var backgroundAssistant: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("废纸篓后台助手").font(.system(size: 13, weight: .semibold))
-                Spacer()
-                Label(assistantStatusText, systemImage: assistantStatus == .enabled ? "checkmark.circle.fill" : "circle")
-                    .font(.caption).foregroundStyle(assistantStatus == .enabled ? Color.green : .secondary)
+        let enabled = assistantStatus == .enabled
+        return VStack(alignment: .leading, spacing: 0) {
+            SettingsRow(symbol: "sparkles.rectangle.stack", title: "废纸篓后台助手",
+                        detail: "退出 Clero 后，后台助手可继续检查废纸篓。请同时开启上方的废纸篓提醒。") {
+                EmptyView()
             }
-            Text("退出 Clero 后，后台助手可继续检查废纸篓。请同时开启上方的废纸篓提醒。")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack {
-                switch assistantStatus {
-                case .notRegistered, .notFound:
-                    Button("启用后台助手") { setAssistantEnabled(true) }
-                case .enabled, .requiresApproval:
-                    Button("停用后台助手") { setAssistantEnabled(false) }
-                    Button("打开系统登录项设置") { BackgroundAssistantService.openSystemSettings() }
-                case nil:
-                    EmptyView()
-                @unknown default:
-                    EmptyView()
+            HStack(spacing: 6) {
+                Circle().fill(enabled ? Theme.success : Theme.inkTertiary.opacity(0.5)).frame(width: 7, height: 7)
+                Text(assistantStatusText).font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(enabled ? Theme.success : Theme.inkSecondary)
+            }
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .background(enabled ? Theme.successSoft : Theme.inset, in: Capsule())
+            .padding(.leading, 52).padding(.bottom, 12).padding(.top, -2)
+            if assistantStatus != nil || assistantError != nil {
+                SettingsDivider()
+                HStack(spacing: 8) {
+                    switch assistantStatus {
+                    case .notRegistered, .notFound:
+                        Button("启用后台助手") { setAssistantEnabled(true) }
+                            .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                    case .enabled, .requiresApproval:
+                        Button("停用后台助手") { setAssistantEnabled(false) }.buttonStyle(WorkspaceButtonStyle())
+                        Button("打开系统登录项设置") { BackgroundAssistantService.openSystemSettings() }
+                            .buttonStyle(WorkspaceButtonStyle())
+                    case nil:
+                        EmptyView()
+                    @unknown default:
+                        EmptyView()
+                    }
+                    Spacer(minLength: 0)
                 }
-            }
-            if let assistantError {
-                Label(assistantError, systemImage: "xmark.octagon.fill").font(.caption).foregroundStyle(.red)
+                .padding(.leading, 52).padding(.trailing, 14).padding(.vertical, 10)
+                if let assistantError {
+                    Label(assistantError, systemImage: "xmark.octagon.fill").font(.system(size: 11.5))
+                        .foregroundStyle(Theme.destructiveText)
+                        .padding(.leading, 52).padding(.trailing, 14).padding(.bottom, 10)
+                }
             }
         }
         .onAppear(perform: refreshAssistantStatus)
@@ -317,35 +388,29 @@ struct PreferencesView: View {
     }
 
     private var advanced: some View {
-        page("高级") {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("未使用应用的判定").font(.system(size: 13))
-                        Text("超过这段时间没有打开的应用会归入“未使用”。").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
+        page("高级", "外观、未使用应用的判定，以及恢复默认设置。") {
+            SettingsGroup(title: "显示") {
+                SettingsRow(symbol: "circle.lefthalf.filled", title: "外观") {
+                    WorkspaceSegmented(selection: $store.preferences.appearance,
+                                       options: OrganizerAppearance.allCases.map { ($0, $0.rawValue) }, label: "外观")
+                }
+                SettingsDivider()
+                SettingsRow(symbol: "hourglass", title: "未使用应用的判定",
+                            detail: "超过这段时间没有打开的应用会归入“未使用”。") {
                     Picker("未使用应用的判定", selection: $store.preferences.unusedAge) {
                         ForEach(OrganizerUnusedAge.allCases) { Text($0.rawValue).tag($0) }
-                    }.labelsHidden().fixedSize()
+                    }
+                    .labelsHidden().fixedSize()
                 }
-                Divider()
-                HStack {
-                    Text("外观").font(.system(size: 13))
-                    Spacer()
-                    Picker("外观", selection: $store.preferences.appearance) {
-                        ForEach(OrganizerAppearance.allCases) { Text($0.rawValue).tag($0) }
-                    }.labelsHidden().fixedSize()
+            }
+            SettingsGroup {
+                SettingsRow(symbol: "arrow.counterclockwise", title: "重置设置",
+                            detail: "恢复默认设置，并清空手动添加的扫描位置和排除项。",
+                            tint: Theme.destructiveText, wash: Theme.destructiveSoft) {
+                    Button("重置…") { showReset = true }
+                        .buttonStyle(WorkspaceButtonStyle()).foregroundStyle(Theme.destructiveText)
                 }
-            }.card()
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("重置设置").font(.system(size: 13))
-                    Text("恢复默认设置，并清空手动添加的扫描位置和排除项。").font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("重置…", role: .destructive) { showReset = true }
-            }.card()
+            }
         }
     }
 
@@ -379,75 +444,104 @@ struct PreferencesView: View {
 struct DiskAccessSettings: View {
     @EnvironmentObject private var store: AppStore
     @State private var access: TrashFolderWatcher.AccessReport?
+    @State private var granted = FullDiskAccess.isGranted
 
     var body: some View {
         let assistant = BackgroundAssistantService.bundleURL
-        VStack(alignment: .leading, spacing: 14) {
-            Text("在 macOS 的「隐私与安全性」→「完全磁盘访问权限」中管理受保护位置的访问。")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 20) {
+            statusCard
             if !store.scanAccess.blockedFolders.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("上次扫描无法读取的位置", systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.caution)
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(store.scanAccess.blockedFolders, id: \.self) { folder in
-                                Text((folder.path as NSString).abbreviatingWithTildeInPath)
-                                    .font(.caption).textSelection(.enabled)
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.frame(maxHeight: 64)
-                }.card()
+                SettingsGroup(title: granted ? "上次扫描时无法读取的位置" : "目前无法读取的位置",
+                              footnote: granted ? "授权已生效。重新扫描后，这些位置会被纳入。" : nil) {
+                    ForEach(store.scanAccess.blockedFolders, id: \.self) { folder in
+                        SettingsPathRow(path: folder.path) {
+                            Image(systemName: granted ? "arrow.clockwise" : "lock.fill").font(.system(size: 11))
+                                .foregroundStyle(granted ? Theme.accentText : Theme.cautionText)
+                        }
+                        if folder != store.scanAccess.blockedFolders.last { SettingsDivider(inset: 49) }
+                    }
+                }
             }
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("授权步骤").font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    Button("打开系统设置") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }.buttonStyle(.borderedProminent)
+            SettingsGroup(title: "需要授权的程序",
+                          footnote: "列表里找不到时，点系统设置中的 + 号，或把下面的程序直接拖进列表。") {
+                SettingsRow(symbol: "app.badge.checkmark", title: "Clero",
+                            detail: granted ? "已获得完全磁盘访问权限" : "扫描关联文件、残留文件和恢复移除项目时需要") {
+                    Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL]) }
+                        .buttonStyle(ChipButtonStyle())
                 }
-                Text("在系统设置的列表中打开 Clero 的开关。列表里没有时，把应用从访达拖进去。")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Button("在访达中显示本应用") {
-                        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
-                    }
-                    if let assistant {
-                        Button("在访达中显示后台助手") {
-                            NSWorkspace.shared.activateFileViewerSelecting([assistant])
-                        }
+                if let assistant {
+                    SettingsDivider()
+                    SettingsRow(symbol: "sparkles.rectangle.stack", title: "废纸篓后台助手",
+                                detail: trashDetail) {
+                        Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([assistant]) }
+                            .buttonStyle(ChipButtonStyle())
                     }
                 }
-                if assistant != nil {
-                    Text("废纸篓后台助手独立运行，需要在同一处单独授权。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }.card()
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("检查结果").font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    Button("检查废纸篓访问", action: checkAccess)
-                    Button("重新扫描", action: store.rescanAfterCheckingDiskAccess)
-                        .disabled(store.scanning || store.removalProgress != nil)
-                }
-                if let access {
-                    InfoRow(label: "当前用户废纸篓", value: homeTrashText(access.home))
-                    if access.unavailableExternalVolumes > 0 {
-                        Text("有 \(access.unavailableExternalVolumes) 个已挂载卷的废纸篓无法读取。")
-                            .font(.caption).foregroundStyle(Theme.caution)
-                    }
-                } else {
-                    Text("授权后点“检查废纸篓访问”确认，再重新扫描。").font(.caption).foregroundStyle(.secondary)
-                }
-            }.card()
+            }
         }
+        .onAppear(perform: refresh)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if access != nil { checkAccess() }
+            refresh()
         }
+    }
+
+    private var statusCard: some View {
+        HStack(alignment: .top, spacing: 16) {
+            Image(systemName: granted ? "checkmark.shield.fill" : "lock.shield.fill")
+                .font(.system(size: 26, weight: .semibold))
+                .foregroundStyle(granted ? Theme.success : Theme.cautionText)
+                .frame(width: 54, height: 54)
+                .background(granted ? Theme.successSoft : Theme.cautionSoft,
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(granted ? "已获得完全磁盘访问权限" : "Clero 还没有完全磁盘访问权限")
+                    .font(.system(size: 15, weight: .semibold))
+                Text(granted ? "受保护的文件夹和废纸篓都可以读取。"
+                     : "在系统设置中打开 Clero 的开关。开关已打开却仍显示无权限时，先把 Clero 从列表中移除再添加，然后重新打开 Clero。")
+                    .font(.system(size: 12)).foregroundStyle(Theme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    if granted {
+                        Button("重新扫描", action: store.rescanAfterCheckingDiskAccess)
+                            .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                            .disabled(store.scanning || store.removalProgress != nil)
+                    } else {
+                        Button { FullDiskAccess.openSettings() } label: {
+                            Label("打开系统设置", systemImage: "arrow.up.forward.app")
+                        }
+                        .buttonStyle(WorkspaceButtonStyle(prominent: true))
+                        Button("重新打开 Clero") { FullDiskAccess.relaunch() }
+                            .buttonStyle(WorkspaceButtonStyle())
+                            .help("有些情况下，授权要在 Clero 重新启动后才生效。")
+                    }
+                }
+                .padding(.top, 6)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(granted ? Theme.success.opacity(0.35) : Theme.caution.opacity(0.35), lineWidth: 1))
+        .animation(.easeInOut(duration: 0.2), value: granted)
+    }
+
+    private var trashDetail: String {
+        guard let access else { return "退出 Clero 后检查废纸篓，需要单独授权" }
+        switch access.home {
+        case .readable:
+            return access.unavailableExternalVolumes > 0
+                ? "有 \(access.unavailableExternalVolumes) 个外接磁盘的废纸篓无法读取" : "需要单独授权；当前废纸篓可以读取"
+        case .missing: return "需要单独授权；当前用户还没有废纸篓文件夹"
+        case .unavailable: return "需要单独授权；当前无法读取废纸篓"
+        }
+    }
+
+    private func refresh() {
+        granted = FullDiskAccess.isGranted
+        checkAccess()
     }
 
     private func checkAccess() {
@@ -460,5 +554,41 @@ struct DiskAccessSettings: View {
         case .missing: return "尚无废纸篓文件夹"
         case .unavailable: return "无法读取"
         }
+    }
+}
+
+/// Settings sidebar entry: the chosen section sits on a raised white capsule, the rest stay flat.
+private struct PreferencesSidebarItem: View {
+    let section: PreferencesSection
+    let selected: Bool
+    let namespace: Namespace.ID
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: section.symbol).font(.system(size: 13, weight: .medium)).frame(width: 18)
+                    .foregroundStyle(selected ? Theme.accentText : Theme.inkSecondary)
+                    .accessibilityHidden(true)
+                Text(section.title).font(.system(size: 13, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? Theme.inkPrimary : Theme.inkSecondary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10).frame(height: 32)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.canvas)
+                        .shadow(color: Theme.inkPrimary.opacity(0.08), radius: 2, y: 1)
+                        .matchedGeometryEffect(id: "selection", in: namespace)
+                } else if hovering {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.inkPrimary.opacity(0.05))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

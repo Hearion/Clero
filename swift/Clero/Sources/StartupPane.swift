@@ -149,15 +149,16 @@ struct StartupPane: View {
                             .listStyle(.inset).scrollContentBackground(.hidden)
                         }
                     }
+                    backgroundReadFooter
                 }
             } inspector: {
                 VStack(spacing: 0) {
                     PaneBar(title: "启动项详情") {
                         Button("打开登录项设置", action: openLoginSettings)
-                            .controlSize(.small)
+                            .buttonStyle(ChipButtonStyle())
                     }
                     WorkspaceRule()
-                    detail
+                    detail.selectionReveal(selectedID)
                 }
             }
             if let error = store.startupError {
@@ -172,7 +173,6 @@ struct StartupPane: View {
                 Text(note).font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)
             }
-            backgroundReadFooter
         }
         .onAppear { updateSelection(items.map(\.id)) }
         .onChange(of: items.map(\.id), perform: updateSelection)
@@ -203,7 +203,9 @@ struct StartupPane: View {
                     Spacer()
                     Button("取消读取", action: store.stopStartupBackgroundRead)
                 } else {
-                    Text(store.startupBackgroundFeedback?.message ?? "补查 macOS 登记的后台项目和授权状态。")
+                    Text(store.startupBackgroundFeedback?.message ?? "补查系统登记的后台项目")
+                        .lineLimit(1).truncationMode(.tail)
+                        .help(store.startupBackgroundFeedback?.message ?? "补查 macOS 登记的后台项目和授权状态。")
                     Spacer()
                     Button(store.startupBackgroundFeedback == nil ? "读取后台项目…" : "重新读取…",
                            action: store.readStartupBackground)
@@ -211,12 +213,14 @@ struct StartupPane: View {
                         .help("读取 macOS 的后台项目登记，系统可能会要求管理员授权。")
                 }
             }
-            .font(.caption)
+            .font(.system(size: 11.5))
+            .lineLimit(1)
             .foregroundStyle(Theme.inkSecondary)
-            .controlSize(.small)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-            .frame(minHeight: 33)
+            .buttonStyle(ChipButtonStyle())
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .frame(minHeight: 50)
+            .background(Theme.toolbar)
         }
     }
 
@@ -244,7 +248,7 @@ struct StartupPane: View {
             if item.action?.canToggle == true, let enabled = item.enabled {
                 Toggle("启用 \(item.name)", isOn: Binding(get: { enabled }, set: { value in
                     requestToggle(value, for: item)
-                })).labelsHidden().toggleStyle(.switch).disabled(working)
+                })).labelsHidden().toggleStyle(.switch).controlSize(.small).tint(Theme.accent).disabled(working)
             } else if item.kind == .appLogin && item.labelConflict == nil {
                 Button(action: openLoginSettings) {
                     Image(systemName: "gear")

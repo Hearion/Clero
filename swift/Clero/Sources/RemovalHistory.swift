@@ -117,7 +117,8 @@ enum RestoreStatus: String, LocalizedError {
     case ready = "废纸篓中"
     case restored = "已恢复"
     case permanentlyRemoved = "已永久删除"
-    case trashUnavailable = "废纸篓位置不可用"
+    case trashUnavailable = "已不在废纸篓中"
+    case trashAccessDenied = "无权访问废纸篓"
     case finishCrossVolumeRestore = "跨卷恢复待完成"
     case finishSafariRegistrationRestore = "Safari 扩展注册待恢复"
     case safariArchiveChanged = "已恢复的 Safari 扩展文件已变化"
@@ -179,6 +180,11 @@ struct RemovalEntry: Codable, Identifiable {
         if crossVolumeRestore?.trashCleanupStarted == true { return .crossVolumeDestinationChanged }
         let held = crossVolumeRestore?.heldFile(for: trashed)
         guard trashed?.isCurrent == true || held?.isCurrent == true else { return .trashUnavailable }
+        // stat succeeds without Full Disk Access, but opening the Trash folder to move the item back does not.
+        if let source = held?.isCurrent == true ? held : trashed,
+           !Self.canOpenDirectory(source.url.deletingLastPathComponent()) {
+            return .trashAccessDenied
+        }
         guard let original, original.hasSameParent else { return .parentUnavailable }
         var info = stat()
         let result = original.url.path.withCString { lstat($0, &info) }
@@ -261,13 +267,24 @@ struct RemovalEntry: Codable, Identifiable {
         let parent = target.url.deletingLastPathComponent()
         guard FileIdentity.hasDirectPath(parent) else { throw unavailable }
         let descriptor = open(parent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else { throw unavailable }
+        guard descriptor >= 0 else {
+            if unavailable == .trashUnavailable, errno == EPERM || errno == EACCES { throw RestoreStatus.trashAccessDenied }
+            throw unavailable
+        }
         var information = stat()
         guard fstat(descriptor, &information) == 0, matches(information, target.parentIdentity) else {
             close(descriptor)
             throw unavailable
         }
         return descriptor
+    }
+
+    /// Whether this process may open the folder, which is what Full Disk Access gates for the Trash.
+    static func canOpenDirectory(_ url: URL) -> Bool {
+        let descriptor = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard descriptor >= 0 else { return !(errno == EPERM || errno == EACCES) }
+        close(descriptor)
+        return true
     }
 
     static func matches(_ attributes: stat, _ identity: FileIdentity) -> Bool {
