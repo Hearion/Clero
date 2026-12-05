@@ -13,10 +13,13 @@ struct ExtensionInventorySnapshot: Codable, Equatable {
 
     var version: Int
     var identifiers: [String]
+    /// Folders the recorded scan could not read. Absent after a complete scan.
+    var unreadable: [String]?
 
-    init(version: Int = ExtensionInventorySnapshot.currentVersion, identifiers: [String]) {
+    init(version: Int = ExtensionInventorySnapshot.currentVersion, identifiers: [String], unreadable: [String] = []) {
         self.version = version
         self.identifiers = identifiers
+        self.unreadable = unreadable.isEmpty ? nil : unreadable
     }
 }
 
@@ -45,6 +48,7 @@ final class ExtensionNewestTracker {
     private(set) var lastSaveError: Error?
     private var loaded = false
     private var seen: Set<String>?
+    private var unreadable: Set<String> = []
 
     init(storageURL: URL = ExtensionNewestTracker.standardURL) {
         self.storageURL = storageURL
@@ -63,13 +67,23 @@ final class ExtensionNewestTracker {
     /// A missing, unreadable or incompatible file establishes a baseline
     /// without marking every current item newest; the reference's per-item
     /// newest flags are also empty on its first start.
+    ///
+    /// `blocked` lists the folders this scan could not read. Such a scan is
+    /// incomplete, so it keeps the items an earlier scan saw instead of
+    /// replacing them, and the next scan does not report what turns up
+    /// inside those folders: it was there before, only hidden.
     @discardableResult
-    func record(_ identifiers: [String]) -> Set<String> {
+    func record(_ identifiers: [String], unreadable blocked: [String] = []) -> Set<String> {
         loadIfNeeded()
         let current = Set(identifiers.filter { !$0.isEmpty })
-        let added = seen.map { current.subtracting($0) } ?? []
-        seen = current
-        save(current)
+        let hidden = unreadable.map { ":" + ($0.hasSuffix("/") ? $0 : $0 + "/") }
+        let added: Set<String> = seen.map { previous in
+            current.subtracting(previous).filter { key in !hidden.contains(where: key.contains) }
+        } ?? []
+        let inventory = blocked.isEmpty ? current : current.union(seen ?? [])
+        seen = inventory
+        unreadable = Set(blocked)
+        save(inventory)
         return added
     }
 
@@ -79,11 +93,13 @@ final class ExtensionNewestTracker {
     func loadIfNeeded() -> LoadResult {
         guard !loaded else { return seen.map(LoadResult.loaded) ?? .baseline }
         loaded = true
-        seen = read()
+        let snapshot = read()
+        seen = snapshot.map { Set($0.identifiers.filter { !$0.isEmpty }) }
+        unreadable = Set(snapshot?.unreadable ?? [])
         return seen.map(LoadResult.loaded) ?? .baseline
     }
 
-    private func read() -> Set<String>? {
+    private func read() -> ExtensionInventorySnapshot? {
         let manager = FileManager.default
         var isDirectory: ObjCBool = false
         guard manager.fileExists(atPath: storageURL.path, isDirectory: &isDirectory),
@@ -91,7 +107,7 @@ final class ExtensionNewestTracker {
               let data = try? Data(contentsOf: storageURL),
               let snapshot = try? JSONDecoder().decode(ExtensionInventorySnapshot.self, from: data),
               snapshot.version == ExtensionInventorySnapshot.currentVersion else { return nil }
-        return Set(snapshot.identifiers.filter { !$0.isEmpty })
+        return snapshot
     }
 
     private func save(_ identifiers: Set<String>) {
@@ -99,7 +115,7 @@ final class ExtensionNewestTracker {
             let manager = FileManager.default
             try manager.createDirectory(at: storageURL.deletingLastPathComponent(),
                                         withIntermediateDirectories: true)
-            let snapshot = ExtensionInventorySnapshot(identifiers: identifiers.sorted())
+            let snapshot = ExtensionInventorySnapshot(identifiers: identifiers.sorted(), unreadable: unreadable.sorted())
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try encoder.encode(snapshot).write(to: storageURL, options: .atomic)

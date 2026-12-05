@@ -24,7 +24,6 @@ enum Theme {
     static let accentSoft = Color(nsColor: dynamic(light: 0xE6EDFF, dark: 0x2C416B))
     static let accentSoftText = Color(nsColor: dynamic(light: 0x234698, dark: 0xD8E4FF))
     static let onAccent = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x162B59))
-    static let navigationSelection = Color(nsColor: dynamic(light: 0xD6E4FF, dark: 0x314B7A))
     static let navigationMotion = Animation.timingCurve(0.22, 0.76, 0.26, 1, duration: 0.24)
 
     static let destructive = Color(nsColor: dynamic(light: 0xA53637, dark: 0xAB3D3E))
@@ -86,15 +85,6 @@ enum Theme {
     }
 }
 
-extension View {
-    func card(padding: CGFloat = 14) -> some View {
-        self.padding(padding)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).fill(Theme.card))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
-    }
-}
-
 struct InspectorSection<Content: View>: View {
     let title: String
     @ViewBuilder var content: Content
@@ -122,22 +112,6 @@ struct InfoRow: View {
             Text(value).multilineTextAlignment(.trailing).textSelection(.enabled)
         }
         .font(.system(size: 13))
-        .accessibilityElement(children: .combine)
-    }
-}
-
-struct StatTile: View {
-    let value: String
-    let caption: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(value).font(.system(size: 17, weight: .semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-            Text(caption).font(.caption).foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(Theme.inset, in: RoundedRectangle(cornerRadius: Theme.radius))
         .accessibilityElement(children: .combine)
     }
 }
@@ -297,26 +271,6 @@ struct SidebarItem: View {
     }
 }
 
-/// A setting with an explanation and a switch at the trailing edge.
-struct SettingToggle: View {
-    let title: String
-    var detail: String?
-    @Binding var isOn: Bool
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 13))
-                if let detail {
-                    Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 12)
-            Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.small)
-        }
-    }
-}
-
 /// The one checkbox every list uses, so a group and its files never look like different controls.
 struct CheckBox: View {
     let state: AppRemovalCheck
@@ -390,19 +344,6 @@ struct Skeleton: View {
     var body: some View {
         Capsule().fill(Color.primary.opacity(0.10)).frame(width: width, height: height)
             .accessibilityLabel("正在计算")
-    }
-}
-
-/// A small label in a tinted capsule.
-struct Pill: View {
-    let text: String
-    var tint: Color = Theme.accentSoftText
-    var fill: Color = Theme.accentSoft
-
-    var body: some View {
-        Text(text).font(.system(size: 10.5, weight: .medium)).foregroundStyle(tint).lineLimit(1)
-            .padding(.horizontal, 6).padding(.vertical, 1.5)
-            .background(Capsule().fill(fill))
     }
 }
 

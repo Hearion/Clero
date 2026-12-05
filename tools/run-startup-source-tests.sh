@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 
 source_dir=swift/Clero
 sdk=$(xcrun --sdk macosx --show-sdk-path)
-mkdir -p build/startup-source-module-cache
+mkdir -p build/test-module-cache
 fixture=$(mktemp -d "$PWD/build/.startup-source-tests.XXXXXX")
 trap 'find "$fixture" -depth -delete' EXIT
 mkdir "$fixture/home"
@@ -16,7 +16,7 @@ sources=("${(@)sources:#*/Sources/Main.swift}")
 xcrun --sdk macosx clang -isysroot "$sdk" -Wno-deprecated-declarations \
     -c "$source_dir/Native/StartupLoginBridge.c" -o "$fixture/bridge.o"
 xcrun --sdk macosx swiftc -sdk "$sdk" -parse-as-library -whole-module-optimization \
-    -module-cache-path "$PWD/build/startup-source-module-cache" \
+    -module-cache-path "$PWD/build/test-module-cache" \
     -framework CoreServices -I "$source_dir/Native" "${sources[@]}" "$fixture/Main.swift" \
     tools/startup-source-tests.swift "$fixture/bridge.o" -o "$fixture/test"
 HOME="$fixture/home" CFFIXED_USER_HOME="$fixture/home" "$fixture/test" "$fixture/home"

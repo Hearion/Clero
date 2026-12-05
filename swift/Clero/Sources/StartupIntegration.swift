@@ -399,7 +399,9 @@ struct StartupDaemon {
             info.st_mode & S_IFMT != S_IFLNK
     }
 
-    func setEnabled(_ enabled: Bool) throws {
+    /// False when the user dismissed the administrator prompt: nothing was changed and nothing went wrong.
+    @discardableResult
+    func setEnabled(_ enabled: Bool) throws -> Bool {
         guard target.isCurrent, try Data(contentsOf: target.url) == contents else {
             throw StartupError("启动项文件已修改，请重新扫描。")
         }
@@ -418,8 +420,19 @@ struct StartupDaemon {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            throw StartupError(output.isEmpty ? "无法修改系统启动项。" : output)
+            let reason = Self.scriptFailure(output)
+            throw StartupError(reason.isEmpty ? "无法修改系统启动项。" : reason)
         }
+        return output != Self.cancelled
+    }
+
+    private static let cancelled = "cancelled"
+
+    /// osascript reports a failed script as "0:345: execution error: <reason> (<number>)". Only the reason is shown.
+    static func scriptFailure(_ output: String) -> String {
+        output.replacingOccurrences(of: #"^\d+:\d+: execution error: "#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #" \(-?\d+\)$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static let authorization = """
@@ -431,7 +444,7 @@ struct StartupDaemon {
         try
             do shell script commandLine with administrator privileges
         on error errorText number errorNumber
-            if errorNumber is -128 then return "cancelled"
+            if errorNumber is -128 then return "\(cancelled)"
             error errorText number errorNumber
         end try
     end run
@@ -620,7 +633,7 @@ struct StartupInventory {
             if current.pathExtension.lowercased() == "app" {
                 let bundle = current.resolvingSymlinksInPath()
                 if resolved.path == bundle.path || resolved.path.hasPrefix(bundle.path + "/"),
-                   Bundle(url: bundle)?.bundleIdentifier != nil,
+                   BundleInfo.identifier(at: bundle) != nil,
                    let target = RemovalTarget(bundle), target.identity.isDirectory {
                     return target
                 }
@@ -694,9 +707,9 @@ struct StartupInventory {
                                           ownerTarget: RemovalTarget? = nil, hostCopies: [AppBundleCopy] = [],
                                           authorization: SMAppService.Status?, enabled: [String: Bool]?,
                                           runtime: inout StartupRuntimeProbe, action: StartupAction? = nil) -> StartupRecord? {
-        guard FileIdentity(url)?.isDirectory == true, let bundle = Bundle(url: url),
-              let id = bundle.bundleIdentifier, LaunchJob.validLabel(id) else { return nil }
-        let executable = bundle.executableURL
+        guard FileIdentity(url)?.isDirectory == true, let info = BundleInfo.read(at: url),
+              let id = info["CFBundleIdentifier"] as? String, LaunchJob.validLabel(id) else { return nil }
+        let executable = BundleInfo.executableURL(at: url, info: info)
         let status = runtime.status(Launchd.guiDomain, id, path: url, executable: executable,
                                     owner: ownerTarget, hostCopies: hostCopies)
         let isEnabled = authorization.map { $0 == .enabled || $0 == .requiresApproval } ?? enabled?[id] ?? status.loaded
@@ -746,11 +759,11 @@ private struct StartupRuntimeProbe {
             let matchesExecutable = executable.map { service.matchesRunningExecutable($0) } ?? false
             if matchesExecutable { return (true, service.running, nil) }
             if service.running == false, service.programIdentifier == label,
-               let owner, let bundle = Bundle(url: owner.url), let parent = service.parentIdentifier,
-               bundle.bundleIdentifier == parent {
+               let owner, let parent = service.parentIdentifier,
+               BundleInfo.identifier(at: owner.url) == parent {
                 let copies = hostCopies.filter {
                     guard let version = service.parentVersion else { return true }
-                    return Bundle(url: $0.path)?.object(forInfoDictionaryKey: "CFBundleVersion") as? String == version
+                    return BundleInfo.read(at: $0.path)?["CFBundleVersion"] as? String == version
                 }
                 if copies.count == 1 && copies[0].identity == owner.identity { return (true, false, nil) }
             }

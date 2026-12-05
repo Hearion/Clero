@@ -97,12 +97,12 @@ enum DefaultApplicationInventory {
         for url in applications {
             let appURL = url.resolvingSymlinksInPath()
             guard seen.insert(appURL.path).inserted,
-                  let bundle = Bundle(url: appURL),
-                  let documents = bundle.infoDictionary?["CFBundleDocumentTypes"] as? [[String: Any]] else { continue }
+                  let info = BundleInfo.read(at: appURL),
+                  let documents = info["CFBundleDocumentTypes"] as? [[String: Any]] else { continue }
             let localizedInfo = BundleInfoLocalization(app: appURL)
             guard let app = DefaultApplication(url: appURL, localizedInfo: localizedInfo) else { continue }
             let declarationNames = ["UTExportedTypeDeclarations", "UTImportedTypeDeclarations"].reduce(into: [String: String]()) { names, key in
-                for declaration in bundle.infoDictionary?[key] as? [[String: Any]] ?? [] {
+                for declaration in info[key] as? [[String: Any]] ?? [] {
                     if let id = declaration["UTTypeIdentifier"] as? String,
                        let name = declaration["UTTypeDescription"] as? String, !name.isEmpty, names[id] == nil {
                         names[id] = name

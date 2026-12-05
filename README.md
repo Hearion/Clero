@@ -29,7 +29,13 @@ Clero 是一款原生 macOS 应用整理工具，用 SwiftUI 和 AppKit 编写�
 
 ### 扩展
 
-按类别列出安装文件、浏览器扩展（Safari、Chrome、Firefox、Opera）、屏幕保护程序、设置面板、Internet 插件、小组件、快速查看和 Spotlight 插件，以及系统扩展。新增项目会有标记，可移除或加入排除列表。旧版 Safari 扩展会同时移除它的注册信息。
+按类别列出安装文件、浏览器扩展（Safari、Chrome、Firefox、Opera）、屏幕保护程序、设置面板、Internet 插件、小组件、快速查看和 Spotlight 插件。新增项目会有标记，可移除或加入排除列表。旧版 Safari 扩展会同时移除它的注册信息。
+
+App 内置的系统扩展不在这里单独列出，而是作为该 App 的关联文件显示。
+
+### 维护
+
+提供七项系统维护任务：释放 RAM、释放可清除空间、时间机器快照瘦身、修复磁盘权限、刷新 DNS 缓存、加速邮件、为“聚焦”重建索引。需要管理员权限的任务（刷新 DNS、重建索引、修复磁盘权限）由维护代理 `local.clero.maintenance` 执行，它在第一次使用时经管理员授权安装到 `/Library/LaunchDaemons` 和 `/Library/PrivilegedHelperTools`。本地签名的构建每次更新或重新构建后都要重新授权安装；Developer ID 签名的构建只在维护代理本身有变化时才需要。
 
 ### 打开方式
 
@@ -53,7 +59,7 @@ Clero 是一款原生 macOS 应用整理工具，用 SwiftUI 和 AppKit 编写�
 | 移除 | 移除方式（移到废纸篓或永久删除）、未使用应用提醒、移除摘要 |
 | 提醒与助手 | 菜单栏入口（关闭主窗口后仍可用）、废纸篓提醒、后台助手 |
 | 磁盘访问权限 | 检查主应用和后台助手的完全磁盘访问权限，并列出无法读取的位置 |
-| 软件更新 | 当前版本、手动检查更新、自动检查开关；下载、校验并重新启动完成更新 |
+| 软件更新 | 当前版本、手动检查更新、自动检查开关；下载、检查完整性并重新启动完成更新 |
 | 高级 | 判定“长期未使用”的时长、外观、恢复默认设置 |
 
 没有完全磁盘访问权限时，部分位置无法扫描。Clero 会列出这些位置，授权后可以重新扫描。
@@ -71,15 +77,17 @@ open "build/Clero.app"
 
 ### 软件更新
 
-Clero 从本仓库 GitHub Releases 的最新正式版获取更新（草稿和预发布版本不算）。开着“自动检查更新”时，启动后每天最多检查一次，发现新版本会弹窗提醒，可以选择查看、稍后或跳过此版本。菜单“Clero → 检查更新…”可以随时手动检查。
+Clero 从本仓库 GitHub Releases 的最新正式版获取更新（草稿和预发布版本不算）。开着“自动检查更新”时，Clero 运行期间每天最多检查一次，发现新版本会弹窗提醒，可以选择查看、稍后或跳过此版本。菜单“Clero → 检查更新…”可以随时手动检查。
 
 安装前会依次检查：
 
-- 下载文件的 SHA-256 与发布附带的 `.sha256` 一致
+- 完整性：下载文件的 SHA-256 与同一个 Release 附带的 `.sha256` 一致，且 `codesign --verify --deep --strict` 通过
 - 包内应用的 bundle id 与当前应用一致，且版本号更新
-- `codesign --verify --deep --strict` 通过；当前应用用开发者证书签名时，新版本必须来自同一个 Team ID
+- 仅当当前应用用 Developer ID 签名时：新版本必须来自同一个 Team ID。本地签名（ad hoc）的应用没有 Team ID，这一项会跳过
 
-全部通过后，点“重新启动以更新”，Clero 退出，由一个小脚本替换原应用并重新打开。替换失败时会放回旧版本。Clero 所在的文件夹必须可写；从隔离位置（App Translocation）运行时不能自动更新。
+前两项只能发现下载损坏或文件不完整，不能证明更新来自谁：`.sha256` 和安装包放在同一个 Release 里，本地签名也谁都能生成。所以本地签名的构建无法证明更新的发布者，更新的可信程度等同于这个 GitHub 仓库的 Release；要验证发布者，需要用 Developer ID 签名发布。
+
+全部通过后，点“重新启动以更新”，Clero 退出，退出时启动一个小脚本替换原应用并重新打开。替换失败时会放回旧版本。退出被取消时（例如维护任务还在运行）不会替换，需要再点一次。Clero 所在的文件夹必须可写；从隔离位置（App Translocation）运行时不能自动更新。
 
 ## 发布新版本
 
@@ -99,7 +107,7 @@ git push origin v0.2.0
 
 在 Actions 页面手动运行（workflow_dispatch）只打包，产物作为 workflow artifact 下载，不创建 Release。
 
-默认是本地签名（ad hoc），指定要求固定为 bundle id，所以更新后完全磁盘访问权限仍然有效。配置下列仓库 Secrets 后，会改用 Developer ID 签名并公证：
+默认是本地签名（ad hoc），指定要求固定为 bundle id，所以更新后完全磁盘访问权限仍然有效。代价是：bundle id 不是身份，本机上任何用同一个 bundle id 做本地签名的程序都满足这条要求，会继承 Clero 已获得的完全磁盘访问权限。这只适合自己构建自己用；对外分发的版本建议用 Developer ID 签名。配置下列仓库 Secrets 后，会改用 Developer ID 签名并公证：
 
 | Secret | 说明 |
 | --- | --- |
@@ -118,6 +126,9 @@ swift/
   Clero/
     Sources/                  应用源代码（SwiftUI / AppKit）
     Native/                   启动项相关的 C 互操作代码
+    MaintenanceAgent/         以 root 运行的维护代理
+    Packaging/                DMG 打包脚本，以及手动重新生成 AssistantIcon.png、dmg-background.tiff 的脚本
+    Package.swift             SwiftPM 清单（不含维护代理；发布构建用 build.sh）
     AppIcon.svg / .png        应用图标
     Info.plist                主应用配置
     TrashAssistant-Info.plist 废纸篓后台助手配置
@@ -139,7 +150,7 @@ zsh tools/run-scan-access-report-tests.sh
 zsh tools/run-trash-assistant-recovery-test.sh
 ```
 
-- 后台助手回归需要在 macOS 图形登录会话中运行。它会使用专用登录项和临时 HFS+ 测试卷，验证这些流程：系统启动助手、发现新移入废纸篓的应用、通过 Launch Services 交接检查请求、注销登录项后助手退出。恢复回归分别用临时 APFS 和 HFS+ 测试卷。
+- 后台助手回归需要在 macOS 图形登录会话中运行。脚本先直接运行助手（`--verify-recovery`），验证检查请求没有得到主应用确认时，助手会保留这条提醒，并在主应用随后正常启动时把提醒连同原路径交给它，废纸篓里的项目保持不动。之后它会使用专用登录项和临时 HFS+ 测试卷，验证这些流程：系统启动助手、发现新移入废纸篓的应用、通过 Launch Services 交接检查请求、注销登录项后助手退出。恢复回归分别用临时 APFS 和 HFS+ 测试卷。
 - 浏览器扩展回归在临时 HFS+ 测试卷上，验证旧版 Safari 扩展文件和注册信息的移除、重试和恢复。
 - 启动项回归只注册专用的测试夹具。
 - 需要挂载测试卷的回归把夹具放在 `~/Library/Caches/clero-tests/`，结束后自动清理。

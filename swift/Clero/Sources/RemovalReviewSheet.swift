@@ -113,7 +113,7 @@ struct RemoveSheet: View {
                     notice("应用已在废纸篓。请核对要移除的关联文件。")
                 }
                 if resetting {
-                    notice("应用程序及其「应用程序支持」目录会保留。")
+                    notice("应用程序及其“应用程序支持”目录会保留。")
                 }
                 if store.previewUpdatesSafariRegistration {
                     notice("移除扩展文件时，也会清除对应的 Safari 注册条目。")
@@ -305,7 +305,7 @@ struct RemoveSheet: View {
     }
 
     private func removalInProgress(_ progress: RemovalProgress) -> some View {
-        let permanent = !store.restoring && store.previewRemovalMethod == .permanent
+        let permanent = !store.restoring && retryIsPermanent
         let title = store.restoring ? "正在放回原位置" : resetting ? "正在重置应用程序"
             : permanent ? "正在永久删除" : "正在移到废纸篓"
         let fraction = progress.total > 0 ? min(1, Double(progress.processed) / Double(progress.total)) : 0
@@ -407,7 +407,8 @@ struct RemoveSheet: View {
     /// A finished batch with nothing left to do: one centred confirmation instead of an empty report page.
     private var successResult: some View {
         let lines = store.lastRemoved.split(separator: "\n").map(String.init)
-        let toTrash = !store.restoring && store.previewRemovalMethod != .permanent
+        // Dock-only batches are recorded in history even under permanent deletion, so they still offer it.
+        let toTrash = !store.restoring && !retryIsPermanent
         let title = store.restoring ? "恢复完成" : resetting ? "重置完成" : "移除完成"
         return VStack(spacing: 0) {
             Spacer(minLength: 18)
@@ -424,7 +425,7 @@ struct RemoveSheet: View {
                 if store.restoring {
                     Text("项目已回到原来的位置。").foregroundStyle(Theme.inkTertiary)
                 } else if toTrash {
-                    Text("可在「移除历史」中恢复到原位置。").foregroundStyle(Theme.inkTertiary)
+                    Text("可在“移除历史”中恢复到原位置。").foregroundStyle(Theme.inkTertiary)
                 }
             }
             .font(.callout).multilineTextAlignment(.center).textSelection(.enabled)

@@ -47,6 +47,31 @@ struct PackageReceiptInventory {
         "app", "framework", "bundle", "xpc", "appex", "plugin", "saver", "prefpane", "systemextension"
     ]
 
+    /// What `lsbom` said about one receipt. Listing every receipt on every scan is slow, so the answer is kept
+    /// for the process and reused while both receipt files are unchanged. `package` is nil for a receipt that
+    /// lists no application.
+    private struct Listing {
+        let bom: ReceiptFile
+        let plist: ReceiptFile
+        let package: Package?
+    }
+
+    private final class ListingCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var listings: [String: Listing] = [:]
+
+        subscript(path: String) -> Listing? {
+            get { lock.withLock { listings[path] } }
+            set { lock.withLock { listings[path] = newValue } }
+        }
+
+        func keep(_ paths: Set<String>) {
+            lock.withLock { listings = listings.filter { paths.contains($0.key) } }
+        }
+    }
+
+    private static let listings = ListingCache()
+
     private let packages: [Package]
 
     init() {
@@ -56,9 +81,10 @@ struct PackageReceiptInventory {
             packages = []
             return
         }
-        packages = files.filter { $0.pathExtension == "plist" }
+        let receipts = files.filter { $0.pathExtension == "plist" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            .concurrentMap(Self.readPackage).compactMap { $0 }
+        Self.listings.keep(Set(receipts.map(\.path)))
+        packages = receipts.concurrentMap(Self.readPackage).compactMap { $0 }
     }
 
     /// Matches the current installed bundle, including its primary executable.
@@ -101,6 +127,7 @@ struct PackageReceiptInventory {
     }
 
     private static func readPackage(_ plistURL: URL) -> Package? {
+        if let known = listings[plistURL.path], known.bom.isCurrent, known.plist.isCurrent { return known.package }
         let identifier = plistURL.deletingPathExtension().lastPathComponent
         guard !identifier.isEmpty,
               let plistFile = ReceiptFile(plistURL),
@@ -133,11 +160,16 @@ struct PackageReceiptInventory {
             let path = base + "/" + relative
             // Refuse an ambiguous manifest with conflicting entries for an indexed file.
             let entry = PayloadFile(size: size, checksum: checksum)
-            if let previous = files.updateValue(entry, forKey: path), previous != entry { return nil }
+            if let previous = files.updateValue(entry, forKey: path), previous != entry {
+                files.removeAll()
+                break
+            }
         }
-        guard !files.isEmpty, bomFile.isCurrent, plistFile.isCurrent else { return nil }
-        return Package(receipt: Receipt(bomURL: bomURL, plistURL: plistURL),
-                       bom: bomFile, plist: plistFile, files: files)
+        guard bomFile.isCurrent, plistFile.isCurrent else { return nil }
+        let package = files.isEmpty ? nil : Package(receipt: Receipt(bomURL: bomURL, plistURL: plistURL),
+                                                    bom: bomFile, plist: plistFile, files: files)
+        listings[plistURL.path] = Listing(bom: bomFile, plist: plistFile, package: package)
+        return package
     }
 
     private static func bomListing(_ url: URL) -> String? {

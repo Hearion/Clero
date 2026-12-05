@@ -17,7 +17,11 @@ enum ApplicationSortMetric: Hashable, Sendable {
             return value == 0 ? "无权限" : "有权限"
         case .verification:
             guard let value else { return "待验证" }
-            return value == ApplicationVerificationRank.verified.rawValue ? "已验证" : "未验证"
+            switch ApplicationVerificationRank(rawValue: value) {
+            case .verified: return "已验证"
+            case .signed: return "已签名"
+            case .unverified, nil: return "未验证"
+            }
         }
     }
 }

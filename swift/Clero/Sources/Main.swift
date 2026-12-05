@@ -126,6 +126,7 @@ struct AppInstallation: Hashable, Sendable {
     }
 
     var isCurrent: Bool {
+        // The target is checked before and after the read, so a bundle swapped while Info.plist is read is caught.
         target.isCurrent && Self.bundleRevision(at: url) == revision && target.isCurrent
     }
 
@@ -147,14 +148,6 @@ private extension AppInstallation {
 
 enum AppRemovalCheck: Equatable {
     case none, some, all
-
-    var symbol: String {
-        switch self {
-        case .none: return "square"
-        case .some: return "minus.square.fill"
-        case .all: return "checkmark.square.fill"
-        }
-    }
 
     var title: String {
         switch self {
@@ -200,11 +193,21 @@ private struct RemovalPreviewItem {
         case registeredApplications(Set<String>)
         case sharedApplicationFiles(knownPaths: [String: [URL]], helpers: Set<String>)
 
-        var isInstalled: Bool {
+        /// A removal batch lists the registered descendants once and hands them to every file it checks.
+        var needsDescendantIDs: Bool {
             switch self {
-            case .remainingFile(let id): return Scanner.shared.registeredApplicationOwnsService(id)
+            case .remainingFile, .shortPreference: return true
+            case .registeredApplications, .sharedApplicationFiles: return false
+            }
+        }
+
+        func isInstalled(descendantIDs: [String: Set<String>]? = nil) -> Bool {
+            switch self {
+            case .remainingFile(let id):
+                return Scanner.shared.registeredApplicationOwnsService(id, descendantIDs: descendantIDs)
             case .shortPreference(let identifier, let sourceDomain):
-                return Scanner.shared.registeredApplicationOwnsShortPreference(identifier, sourceDomain: sourceDomain)
+                return Scanner.shared.registeredApplicationOwnsShortPreference(identifier, sourceDomain: sourceDomain,
+                                                                               descendantIDs: descendantIDs)
             case .registeredApplications(let ids):
                 return ids.contains(where: Scanner.shared.hasRegisteredApplication(withIdentifier:))
             case .sharedApplicationFiles(let pathsByIdentifier, let helpers):
@@ -283,6 +286,8 @@ private struct RemovalBatch {
     let dockCount: Int
     let permanent: Bool
     var removedFiles = 0
+    /// Files and folders inside the removed entries, which is what the progress bar counts.
+    var removedContents = 0
     var removedDockIcons = 0
     var removedApplications = Set<FileIdentity>()
     var legacySafari: LegacySafariRemovalBatch? = nil
@@ -294,8 +299,10 @@ private struct RemovalBatch {
         var lines: [String] = []
         if stopped { lines.append("已停止移除。") }
         if fileCount > 0 {
-            lines.append(permanent ? "已永久删除 \(removedFiles) / \(fileCount) 项。"
-                                   : "已将 \(removedFiles) / \(fileCount) 项移到废纸篓。")
+            // "项" counts entries, the unit the history and the restore summary use.
+            let contents = removedContents > removedFiles ? "（共 \(removedContents) 个文件项目）" : ""
+            lines.append(permanent ? "已永久删除 \(removedFiles) / \(fileCount) 项\(contents)。"
+                                   : "已将 \(removedFiles) / \(fileCount) 项\(contents)移到废纸篓。")
         }
         if dockCount > 0 { lines.append("已从 Dock 移除 \(removedDockIcons) / \(dockCount) 个图标。") }
         lines += notices
@@ -794,7 +801,7 @@ final class Scanner {
             }
         }
 
-        guard let executable = Bundle(url: url)?.executableURL, executable.path.hasPrefix(url.path + "/"),
+        guard let executable = BundleInfo.executableURL(at: url), executable.path.hasPrefix(url.path + "/"),
               FileIdentity.hasDirectPath(executable),
               let disk = try? executable.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               disk.isRegularFile == true, let executableSize = disk.fileSize else { return size.int64Value }
@@ -1021,7 +1028,10 @@ final class Scanner {
         }
     }
 
-    private func darwinServiceRoots() -> [(String, String)] {
+    /// The per-user Darwin folders never change while Clero runs, so `getconf` only runs once.
+    private func darwinServiceRoots() -> [(String, String)] { Self.darwinServiceRootPaths }
+
+    private static let darwinServiceRootPaths: [(String, String)] = {
         let paths: [(String, String)] = [("DARWIN_USER_CACHE_DIR", "系统缓存"), ("DARWIN_USER_TEMP_DIR", "临时文件")].compactMap { key, kind in
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/getconf")
@@ -1044,7 +1054,7 @@ final class Scanner {
         guard let values = try? sibling.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
               values.isDirectory == true, values.isSymbolicLink == false else { return paths }
         return paths + [(sibling.path, "临时文件")]
-    }
+    }()
 
     private func embeddedIdentifiers(of app: AppRecord) -> Set<String> {
         let parent = app.bundleID.lowercased()
@@ -1280,8 +1290,9 @@ final class Scanner {
             registeredHostOwnsEmbeddedApplication(identifier, descendantIDs: descendants)
     }
 
-    func registeredApplicationOwnsShortPreference(_ identifier: String, sourceDomain: String) -> Bool {
-        let descendants = registeredDescendantApplicationIDs()
+    func registeredApplicationOwnsShortPreference(_ identifier: String, sourceDomain: String,
+                                                  descendantIDs: [String: Set<String>]? = nil) -> Bool {
+        let descendants = descendantIDs ?? registeredDescendantApplicationIDs()
         if registeredApplicationOwnsService(identifier, descendantIDs: descendants) { return true }
         guard identifier != sourceDomain, let vendor = RemainsOrigin.preferenceVendor(of: identifier) else { return false }
         return registeredApplicationOwnsService(sourceDomain, descendantIDs: descendants) ||
@@ -1297,7 +1308,7 @@ final class Scanner {
         })
     }
 
-    private func registeredDescendantApplicationIDs() -> [String: Set<String>] {
+    fileprivate func registeredDescendantApplicationIDs() -> [String: Set<String>] {
         typealias CopyApplicationURLs = @convention(c) (UnsafeMutablePointer<Unmanaged<CFArray>?>) -> OSStatus
         guard let launchServices = CFBundleGetBundleWithIdentifier("com.apple.LaunchServices" as CFString),
               let entryPoint = CFBundleGetFunctionPointerForName(launchServices, "_LSCopyAllApplicationURLs" as CFString)
@@ -1400,7 +1411,7 @@ final class Scanner {
         let roots = serviceRoots.compactMap { path, kind -> (String, String)? in
             let folder = (path as NSString).lastPathComponent
             guard path.hasPrefix("~/"), supportedFolders.contains(folder) else { return nil }
-            return (path, folder == "HTTPStorages" ? "应用程序支持" : kind)
+            return (path, kind)
         } + darwinServiceRoots().filter { $0.1 == "系统缓存" || $0.0.hasSuffix("/T") }
 
         func isUnclaimed(_ file: URL) -> Bool {
@@ -1562,7 +1573,7 @@ final class Scanner {
                                       onScanError: onScanError)
             }
         }
-        for (library, removable) in [(userLibrary, true), (systemLibrary, false)] {
+        for (library, removable) in [(userLibrary, true), (systemLibrary, false)] where removable || searchSystemFolders {
             for (folder, suffixes, kind) in Self.importerLocations {
                 let dir = library.appendingPathComponent(folder)
                 let children = scanDirectoryContents(at: dir, keys: [.isSymbolicLinkKey], options: .skipsHiddenFiles,
@@ -1756,15 +1767,7 @@ final class AppStore: ObservableObject {
             if appsFilter == .selected, oldValue != selectedAppBundles { verificationScopeChanged() }
         }
     }
-    @Published private(set) var selectedDeps = Set<String>() {
-        didSet {
-            guard !selectedRemainsSources.isEmpty else { return }
-            let active = Set(selectedDeps.compactMap { remainsSourceByFile[$0] })
-            if !selectedRemainsSources.isSubset(of: active) { selectedRemainsSources.formIntersection(active) }
-        }
-    }
-    @Published private var selectedRemainsSources = Set<String>()
-    private var remainsSourceByFile: [String: String] = [:]
+    @Published private(set) var selectedDeps = Set<String>()
     @Published private(set) var selectedAssociated = Set<String>() {
         didSet {
             if appsFilter == .selected, oldValue != selectedAssociated { verificationScopeChanged() }
@@ -1985,10 +1988,15 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func clearHistory(day: DateInterval?) throws {
-        guard canClearHistory else { return }
-        try persistHistory()
-        replaceHistory(try history.clear(day: day))
+    /// Returns how many records stayed because their cross-volume restore could not be closed.
+    @discardableResult
+    func clearHistory(day: DateInterval?) throws -> Int {
+        guard canClearHistory else { return 0 }
+        // Clearing locks, reads and rewrites the file itself, so only unsaved records need a save first.
+        if !unwrittenRemovals.isEmpty || !unwrittenRestorations.isEmpty { try persistHistory() }
+        let cleared = try history.clear(day: day)
+        replaceHistory(cleared.entries)
+        return cleared.kept
     }
 
     private func replaceHistory(_ entries: [RemovalEntry]) {
@@ -2002,6 +2010,11 @@ final class AppStore: ObservableObject {
     }
 
     private func persistHistory() throws {
+        guard !unwrittenRemovals.isEmpty || !unwrittenRestorations.isEmpty else {
+            // Nothing to add: check what a save needs without rewriting the whole file.
+            replaceHistory(try history.verifyWritable())
+            return
+        }
         replaceHistory(try history.save(adding: unwrittenRemovals, restoring: unwrittenRestorations))
         unwrittenRemovals.removeAll()
         unwrittenRestorations.removeAll()
@@ -2118,7 +2131,7 @@ final class AppStore: ObservableObject {
 
     /// One line under the page title that says what the page holds right now.
     func headerSummary(for tab: Tab) -> String {
-        func bytes(_ value: Int64) -> String { ByteCountFormatter.string(fromByteCount: value, countStyle: .file) }
+        func bytes(_ value: Int64) -> String { humanSize(value) }
         switch tab {
         case .applications:
             if scanning && applications.isEmpty { return "正在查找已安装的应用…" }
@@ -2133,15 +2146,16 @@ final class AppStore: ObservableObject {
             let enabled = startup.filter { $0.enabled == true }.count
             return "\(startup.count) 个启动项目，\(enabled) 个已启用"
         case .extensions:
-            return extensions.isEmpty ? "系统与浏览器扩展" : "\(extensions.count) 个扩展与插件"
+            return visibleExtensions.isEmpty ? "系统与浏览器扩展" : "\(visibleExtensions.count) 个扩展与插件"
         case .openWith:
             return defaults.isEmpty ? "文件类型的默认打开方式" : "\(defaults.count) 种文件类型"
         case .maintenance:
             guard let last = maintenance.lastRun.values.max() else { return "\(MaintenanceTask.allCases.count) 项系统维护任务，按需运行" }
-            return "上次维护 " + last.formatted(.relative(presentation: .named))
+            return "上次维护 " + last.formatted(.relative(presentation: .named).locale(Locale(identifier: "zh-Hans")))
         case .history:
-            let restorable = historyStatuses.values.filter { $0 == .ready }.count
             if removals.isEmpty { return "移除过的项目会记录在这里" }
+            // The same plan the history pane offers under "全选可恢复项目".
+            let restorable = RestorationPlan(entries: removals, statuses: historyStatuses).ordered.count
             return restorable > 0 ? "\(removals.count) 条记录，\(restorable) 项可以恢复" : "\(removals.count) 条记录"
         }
     }
@@ -2182,8 +2196,6 @@ final class AppStore: ObservableObject {
         visibleRemains = remains.filter {
             !excludedSources.contains(RemainsGroup.sourceID($0)) && !preferences.excludes($0.path, in: .applications)
         }
-        remainsSourceByFile = Dictionary(visibleRemains.map { ($0.id, RemainsGroup.sourceID($0)) },
-                                         uniquingKeysWith: { first, _ in first })
     }
 
     var hasNewestRemains: Bool {
@@ -2225,7 +2237,7 @@ final class AppStore: ObservableObject {
     }
 
     func remainsSourceCheck(_ group: RemainsGroup, removable: [DepRecord]) -> AppRemovalCheck {
-        guard selectedRemainsSources.contains(group.id) else { return .none }
+        // Read from the files themselves, so a source fully selected file by file shows as checked too.
         let count = removable.filter { selectedDeps.contains($0.id) }.count
         return count == 0 ? .none : count == removable.count ? .all : .some
     }
@@ -2234,8 +2246,6 @@ final class AppStore: ObservableObject {
         let removable = group.files.filter(canRemoveRemains)
         guard !removable.isEmpty else { return }
         let checked = remainsSourceCheck(group, removable: removable) != .all
-        if checked { selectedRemainsSources.insert(group.id) }
-        else { selectedRemainsSources.remove(group.id) }
         setRemainsChecked(checked, files: removable)
     }
 
@@ -2532,7 +2542,7 @@ final class AppStore: ObservableObject {
                 self.reconcileRemovalSelection(apps: apps, remains: remains)
                 self.applications = apps; self.remains = remains
                 self.publishStartupInventory(startup)
-                self.updateExtensions(extensions)
+                self.updateExtensions(extensions, unreadable: scanAccess.blocked(in: .extensions).map(\.path))
                 self.newestRemains = previousSources.map { previous in
                     Set(self.visibleRemains.map(RemainsGroup.sourceID)).subtracting(previous)
                 } ?? []
@@ -2773,16 +2783,6 @@ final class AppStore: ObservableObject {
     func setFocusedAssociationSelection(_ checked: Bool) {
         guard tab == .applications, canSetFocusedAssociationSelection(checked), let app = selectedApp else { return }
         setDependenciesChecked(checked, files: app.dependencies, for: app)
-    }
-
-    func selectAll() {
-        switch tab {
-        case .applications:
-            setFocusedAssociationSelection(true)
-        case .extensions:
-            setExtensionsChecked(true, items: extensionMatches)
-        default: break
-        }
     }
 
     func deselectAll() {
@@ -3291,7 +3291,10 @@ final class AppStore: ObservableObject {
         dockPreview = entries.compactMap { $0.dockRemoval?.item }
     }
 
-    func confirmPreview() {
+    func confirmPreview() { confirmPreview(historyChecked: false) }
+
+    /// `historyChecked` is set by a caller that has just confirmed the history can be written.
+    private func confirmPreview(historyChecked: Bool) {
         guard showRemove, lastRemoved.isEmpty, !quittingRemovalApps, removalProgress == nil else { return }
         let savedPendingHistory = needsRemovalHistorySave
         if savedPendingHistory {
@@ -3313,7 +3316,7 @@ final class AppStore: ObservableObject {
             removalQuitError = nil
             guard runningRemovalApps.isEmpty else { return }
         }
-        guard savedPendingHistory || ensureRemovalHistoryIsWritable() else { return }
+        guard savedPendingHistory || historyChecked || ensureRemovalHistoryIsWritable() else { return }
         if restoring {
             restoreBatch?.historyWriteError = nil
             removalProgress = RemovalProgress(total: restoreIDs.count)
@@ -3543,7 +3546,8 @@ final class AppStore: ObservableObject {
             guard !Task.isCancelled, let self, self.showRemove else { return }
             self.removalQuitTask = nil
             self.quittingRemovalApps = false
-            self.confirmPreview()
+            // The history was checked right before the apps were asked to quit.
+            self.confirmPreview(historyChecked: true)
             if !self.runningRemovalApps.isEmpty {
                 self.removalQuitError = "仍有应用在运行。退出后可以继续移除。"
             }
@@ -3552,11 +3556,12 @@ final class AppStore: ObservableObject {
 
     private nonisolated static func removeFile(_ target: RemovalTarget, permanent: Bool,
                                                item: RemovalPreviewItem?, removed: Set<FileIdentity>,
-                                               safariRegistry: LegacySafariRegistry?, waitsForOwnerRetry: Bool) -> FileRemovalResult {
+                                               safariRegistry: LegacySafariRegistry?, waitsForOwnerRetry: Bool,
+                                               descendantIDs: [String: Set<String>]? = nil) -> FileRemovalResult {
         guard item?.applications.allSatisfy({ $0.matches(afterRemoving: removed) }) != false else {
             return .failed("应用的位置、标识或版本已变化，请重新检查移除项目。", retryable: false)
         }
-        guard item?.owner?.isInstalled != true else {
+        guard item?.owner?.isInstalled(descendantIDs: descendantIDs) != true else {
             if waitsForOwnerRetry { return .failed("相关应用移除后可重试此文件。", retryable: true) }
             return .failed("已检测到使用此文件的应用，请重新扫描。", retryable: false)
         }
@@ -3606,7 +3611,7 @@ final class AppStore: ObservableObject {
     private func confirmRemoval() async {
         var removed = Set<String>()
         let dockCount = dockPreview.count
-        var batch = removalBatch ?? RemovalBatch(fileCount: preparedRemovalItemCount - dockCount, dockCount: dockCount,
+        var batch = removalBatch ?? RemovalBatch(fileCount: removalPreview.count, dockCount: dockCount,
                                                  permanent: previewRemovalMethod == .permanent)
         if removalBatch == nil {
             let extensions = Set(previewItems.values.compactMap(\.legacySafari))
@@ -3617,6 +3622,15 @@ final class AppStore: ObservableObject {
         }
         batch.historyWriteError = nil
         let permanent = batch.permanent
+        // Listing every registered app is slow, so the leftover owner checks of this batch share one listing.
+        // Each check still asks Launch Services whether the listed apps are registered right now.
+        var descendantIDs: [String: Set<String>]?
+        if previewItems.values.contains(where: { $0.owner?.needsDescendantIDs == true }) {
+            descendantIDs = await Task.detached(priority: .userInitiated) {
+                Scanner.shared.registeredDescendantApplicationIDs()
+            }.value
+        }
+        let batchDescendantIDs = descendantIDs
         let dockDeferred = dockCount > 0 && removalProgress?.stopRequested == true
         var removedDockCount = 0
         if dockCount > 0 && !dockDeferred {
@@ -3694,7 +3708,8 @@ final class AppStore: ObservableObject {
             let waitsForOwnerRetry = item?.owner?.waitsForRetry(in: retryable) == true
             let result = await Task.detached(priority: .userInitiated) {
                 Self.removeFile(target, permanent: permanent, item: item, removed: removedApplications,
-                                safariRegistry: safariRegistry, waitsForOwnerRetry: waitsForOwnerRetry)
+                                safariRegistry: safariRegistry, waitsForOwnerRetry: waitsForOwnerRetry,
+                                descendantIDs: batchDescendantIDs)
             }.value
             switch result {
             case .removed(let trashed):
@@ -3702,7 +3717,8 @@ final class AppStore: ObservableObject {
                 if applications.contains(where: { $0.target.identity == target.identity }) {
                     batch.removedApplications.insert(target.identity)
                 }
-                batch.removedFiles += itemCount
+                batch.removedFiles += 1
+                batch.removedContents += itemCount
                 if let safari { batch.legacySafari?.pendingFiles[safari]?.remove(url) }
                 appendHistory(RemovalEntry(id: UUID(), session: batch.id, date: batch.date,
                     size: item?.size ?? 0, original: target, trashed: trashed, restored: false,
@@ -3778,11 +3794,20 @@ final class AppStore: ObservableObject {
         removalTargets = removalTargets.filter { retryable.contains($0.key) }
         previewItems = previewItems.filter { retryable.contains($0.key) }
         removalProgress = nil
+        settleClosedRemovalSheet()
         offerDeferredTrashReviews()
         if !batch.stopped && failures.isEmpty && batch.notices.isEmpty && batch.historyWriteError == nil
             && !preferences.showRemovalSummary {
             showRemove = false
         }
+    }
+
+    /// A sheet that closed while its batch ran never got to clean up after it: forget the batch now,
+    /// or bring the sheet back when its records still need saving.
+    private func settleClosedRemovalSheet() {
+        guard !showRemove, removalProgress == nil else { return }
+        if needsRemovalHistorySave || needsRestoreHistorySave { showRemove = true }
+        else { endRemovalSheet() }
     }
 
     private func confirmRestore() async {
@@ -3842,6 +3867,7 @@ final class AppStore: ObservableObject {
         lastRemoved = batch.summary
         lastRemovalSucceeded = !batch.stopped && failures.isEmpty && pending.isEmpty && batch.historyWriteError == nil
         removalProgress = nil
+        settleClosedRemovalSheet()
         offerDeferredTrashReviews()
         if !restored.isEmpty { installationsNeedScan = true }
     }
@@ -3902,7 +3928,7 @@ final class AppStore: ObservableObject {
         }
     }
 
-    private func updateExtensions(_ items: [ExtensionRecord]) {
+    private func updateExtensions(_ items: [ExtensionRecord], unreadable: [String]) {
         let previous = Dictionary(extensions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         extensions = items
         let visible = visibleExtensions
@@ -3912,7 +3938,9 @@ final class AppStore: ObservableObject {
         }.map(\.id))
         // Compare with the inventory saved by the previous launch as well as
         // the previous scan in this launch, then replace the saved inventory.
-        let addedKeys = extensionTracker.record(items.map(\.trackingKey))
+        // A scan with unreadable folders is incomplete and must not shrink it.
+        let addedKeys = extensionTracker.record(items.map(\.trackingKey),
+                                                unreadable: unreadable)
         let added = visible.filter { addedKeys.contains($0.trackingKey) }
         newestExtensionIDs = Set(added.map(\.id))
         extensionSorts = extensionSorts.filter { $0.value != .newest }
@@ -4573,7 +4601,7 @@ struct AppDetail: View {
                         HStack {
                             Button("重置应用程序…") { store.resetApps([app.path]) }
                                 .disabled(!store.canRemove(app) || !store.canStartReset)
-                                .help("保留应用本体，只移除它的关联文件")
+                                .help("保留应用本体，只清除它的偏好设置、缓存、日志等数据")
                             Spacer()
                             if store.expertMode {
                                 Button { store.previewAppRemoval(app) } label: {
@@ -4743,7 +4771,7 @@ struct AppDetail: View {
             if kind == SystemExtensionInventory.dependencyKind, #available(macOS 15, *) {
                 Button("打开系统设置") { SMAppService.openSystemSettingsLoginItems() }
                     .controlSize(.small)
-                    .help("在「通用 › 登录项与扩展」中管理系统扩展")
+                    .help("在“通用 › 登录项与扩展”中管理系统扩展")
                     .padding(.leading, 16)
             }
         }
@@ -4817,6 +4845,7 @@ struct HistoryPane: View {
     @State private var confirmsClear = false
     @State private var actionError: String?
     @State private var showsActionError = false
+    @State private var actionErrorTitle = "无法完成历史操作"
 
     private var dates: [Date] {
         Set(store.removals.map { Calendar.current.startOfDay(for: $0.date) }).sorted(by: >)
@@ -4904,7 +4933,7 @@ struct HistoryPane: View {
                 Text("将清除所有移除记录。废纸篓中的文件会保留。")
             }
         }
-        .alert("无法完成历史操作", isPresented: $showsActionError, presenting: actionError) { _ in
+        .alert(actionErrorTitle, isPresented: $showsActionError, presenting: actionError) { _ in
             Button("好", role: .cancel) { }
         } message: { message in
             Text(message)
@@ -5205,8 +5234,13 @@ struct HistoryPane: View {
         } else {
             interval = nil
         }
-        do { try store.clearHistory(day: interval) }
-        catch { showActionError("无法清除移除历史。\(error.localizedDescription)") }
+        do {
+            let kept = try store.clearHistory(day: interval)
+            if kept > 0 {
+                showActionError("其余记录已清除。有 \(kept.formatted()) 条记录因废纸篓所在的磁盘不可用或跨卷恢复尚未完成而保留。",
+                                title: "部分记录已保留")
+            }
+        } catch { showActionError("无法清除移除历史。\(error.localizedDescription)") }
     }
 
     private func revealRestored(_ entry: RemovalEntry) {
@@ -5217,7 +5251,8 @@ struct HistoryPane: View {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    private func showActionError(_ message: String) {
+    private func showActionError(_ message: String, title: String = "无法完成历史操作") {
+        actionErrorTitle = title
         actionError = message
         showsActionError = true
     }
@@ -5414,6 +5449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var trashNoticePreference: AnyCancellable?
     private var trashNotice: TrashNoticePanel?
     private var removalTermination: AnyCancellable?
+    private var removalQuit: AnyCancellable?
     private var assistantTickets = Set<URL>()
     private var assistantReviewTask: Task<Void, Never>?
     private var extensionReport: AnyCancellable?
@@ -5505,6 +5541,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     /// AppKit refuses to quit while a sheet is attached to a window (the request just fails), so Clero's own
     /// quit commands close every sheet first. Used by the Quit items, the updater and permission relaunches.
     @objc func quitClosingSheets(_ sender: Any?) {
+        // A running removal keeps its sheet: closing it now would leave the batch behind and hide a failed
+        // history save. Stop the removal first, then quit unless its records still need saving.
+        if store.removalProgress != nil {
+            store.stopRemoval()
+            if removalQuit == nil {
+                removalQuit = store.$removalProgress.filter { $0 == nil }.prefix(1)
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self] _ in
+                        guard let self else { return }
+                        self.removalQuit = nil
+                        guard !self.store.needsRemovalHistorySave && !self.store.needsRestoreHistorySave else {
+                            return NotificationCenter.default.post(name: .cleroQuitCancelled, object: nil)
+                        }
+                        self.quitClosingSheets(nil)
+                    }
+            }
+            return
+        }
         statusPopover?.close()
         store.showPreferences = false
         store.showAbout = false
@@ -5532,6 +5586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if alert.runModal() == .alertFirstButtonReturn {
                 store.tab = .maintenance
                 displayWindow()
+                NotificationCenter.default.post(name: .cleroQuitCancelled, object: nil)
                 return .terminateCancel
             }
             store.maintenance.cancelStorageRecovery()
@@ -5544,7 +5599,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 .sink { [weak self, weak sender] _ in
                     guard let self else { return }
                     self.removalTermination = nil
-                    sender?.reply(toApplicationShouldTerminate: !self.store.needsRemovalHistorySave && !self.store.needsRestoreHistorySave)
+                    let quit = !self.store.needsRemovalHistorySave && !self.store.needsRestoreHistorySave
+                    if !quit { NotificationCenter.default.post(name: .cleroQuitCancelled, object: nil) }
+                    sender?.reply(toApplicationShouldTerminate: quit)
                 }
         }
         return .terminateLater
@@ -5575,7 +5632,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        // A running maintenance batch keeps Clero alive after the window closes; the Dock icon brings it back.
+        // While a removal is running the window stays open; closing it asks the removal to stop instead.
         guard store.removalProgress != nil else { return true }
         store.stopRemoval()
         return false

@@ -132,7 +132,7 @@ final class TrashFolderWatcher {
         return path == trash || path.hasPrefix(trash + "/")
     }
 
-    static func checkAccess() -> AccessReport {
+    nonisolated static func checkAccess() -> AccessReport {
         let home: AccessReport.Home
         switch Result(catching: { try readDirectory(folder) }) {
         case .success(.some): home = .readable
@@ -186,7 +186,7 @@ final class TrashFolderWatcher {
         volume.appendingPathComponent(".Trashes", isDirectory: true).appendingPathComponent(String(getuid()), isDirectory: true)
     }
 
-    private static func externalLocations() -> [Location] {
+    private nonisolated static func externalLocations() -> [Location] {
         let keys: Set<URLResourceKey> = [.volumeIsLocalKey, .volumeIsReadOnlyKey, .volumeIsRootFileSystemKey]
         let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: Array(keys), options: [.skipHiddenVolumes]) ?? []
         return volumes.compactMap { candidate -> Location? in
@@ -227,7 +227,7 @@ final class TrashFolderWatcher {
         }
     }
 
-    private static func readDirectory(_ folder: URL) throws -> [URL]? {
+    private nonisolated static func readDirectory(_ folder: URL) throws -> [URL]? {
         guard FileIdentity.hasDirectPath(folder) else { throw CocoaError(.fileReadNoPermission) }
         do {
             return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])

@@ -10,7 +10,6 @@ final class SoftwareUpdater: ObservableObject {
     static let shared = SoftwareUpdater()
 
     static let repository = "Hearion/Clero"
-    static var releasesPage: URL { URL(string: "https://github.com/\(repository)/releases")! }
 
     struct Release: Equatable {
         let version: String
@@ -44,6 +43,7 @@ final class SoftwareUpdater: ObservableObject {
     private let defaults = UserDefaults.standard
     private var work: Task<Void, Never>?
     private var staged: URL?
+    private var periodicCheck: Timer?
 
     private enum Keys {
         static let automatic = "updates.checkAutomatically"
@@ -56,7 +56,7 @@ final class SoftwareUpdater: ObservableObject {
         lastChecked = defaults.object(forKey: Keys.lastChecked) as? Date
     }
 
-    static var currentVersion: String {
+    nonisolated static var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
     }
 
@@ -75,6 +75,15 @@ final class SoftwareUpdater: ObservableObject {
 
     /// Once a day at most, and only when the user leaves automatic checks on.
     func checkInBackgroundIfDue() {
+        // The menu bar keeps Clero alive for weeks, so the check after launch is not enough on its own.
+        if periodicCheck == nil {
+            let timer = Timer(timeInterval: 6 * 60 * 60, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.checkInBackgroundIfDue() }
+            }
+            timer.tolerance = 30 * 60
+            RunLoop.main.add(timer, forMode: .common)
+            periodicCheck = timer
+        }
         guard checksAutomatically, !isBusy else { return }
         if let lastChecked, Date().timeIntervalSince(lastChecked) < 20 * 60 * 60 { return }
         check(userInitiated: false)
@@ -152,7 +161,7 @@ final class SoftwareUpdater: ObservableObject {
     }
 
     /// Numeric comparison of dotted versions, so 0.10.0 is newer than 0.9.3.
-    static func isNewer(_ candidate: String, than current: String) -> Bool {
+    nonisolated static func isNewer(_ candidate: String, than current: String) -> Bool {
         func parts(_ version: String) -> [Int] {
             version.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
         }
@@ -199,11 +208,32 @@ final class SoftwareUpdater: ObservableObject {
         else if case .checking = phase { phase = .idle }
     }
 
-    /// Hands the swap to a small shell script that waits for Clero to quit, replaces the bundle, then opens it.
+    /// Asks Clero to quit. The swap itself is handed to a small shell script only once Clero is really
+    /// terminating: the quit can still be cancelled (a running maintenance batch, an unfinished removal), and a
+    /// script started here would then sit waiting and swap the bundle on some unrelated quit hours later.
     func restartToUpdate() {
-        guard case .readyToRestart = phase, let staged else { return }
-        // The swap script is already waiting for Clero to quit; ask again instead of starting a second one.
-        if swapScriptStarted { return NotificationCenter.default.post(name: .cleroQuitRequested, object: nil) }
+        guard case .readyToRestart = phase, staged != nil, !swapScriptStarted else { return }
+        restartRequested = true
+        if terminationObserver == nil {
+            terminationObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated { self?.startSwapIfRequested() }
+            }
+        }
+        // A cancelled quit drops the request, so a later ordinary quit does not swap the bundle.
+        if quitCancelObserver == nil {
+            quitCancelObserver = NotificationCenter.default.addObserver(
+                forName: .cleroQuitCancelled, object: nil, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated { self?.restartRequested = false }
+            }
+        }
+        NotificationCenter.default.post(name: .cleroQuitRequested, object: nil)
+    }
+
+    /// Runs while Clero terminates. The script is a child process that outlives the app: it waits for Clero's
+    /// pid to go away, replaces the bundle (putting the old one back if that fails), then opens it.
+    private func startSwapIfRequested() {
+        guard restartRequested, !swapScriptStarted, case .readyToRestart = phase, let staged else { return }
         let target = Bundle.main.bundlePath
         let script = """
         pid="$1"; new="$2"; target="$3"; work="$4"
@@ -224,16 +254,14 @@ final class SoftwareUpdater: ObservableObject {
         task.arguments = ["-c", script, "clero-update",
                           String(ProcessInfo.processInfo.processIdentifier),
                           staged.path, target, staged.deletingLastPathComponent().deletingLastPathComponent().path]
-        do {
-            try task.run()
-        } catch {
-            phase = .failed("无法启动更新程序：\(error.localizedDescription)")
-            return
-        }
+        // Nothing can be shown this late; if the script cannot start, Clero just quits on the current version.
+        guard (try? task.run()) != nil else { return }
         swapScriptStarted = true
-        NotificationCenter.default.post(name: .cleroQuitRequested, object: nil)
     }
 
+    private var restartRequested = false
+    private var quitCancelObserver: NSObjectProtocol?
+    private var terminationObserver: NSObjectProtocol?
     private var swapScriptStarted = false
 
     /// Replacing the bundle needs write access to the folder it lives in, and a real location on disk.
@@ -249,8 +277,9 @@ final class SoftwareUpdater: ObservableObject {
         return nil
     }
 
-    private static func prepare(_ release: Release,
-                                progress: @escaping @Sendable (Double?) -> Void) async throws -> URL {
+    /// Downloading, hashing, unpacking and verifying all run off the main actor; only the phase is published there.
+    private nonisolated static func prepare(_ release: Release,
+                                            progress: @escaping @Sendable (Double?) -> Void) async throws -> URL {
         let fileManager = FileManager.default
         let work = fileManager.temporaryDirectory.appendingPathComponent("CleroUpdate-\(UUID().uuidString)")
         let unpacked = work.appendingPathComponent("unpacked")
@@ -266,7 +295,7 @@ final class SoftwareUpdater: ObservableObject {
                 guard let expected, try sha256(of: archive) == expected.lowercased() else { throw UpdateError.checksum }
             }
 
-            try run("/usr/bin/ditto", ["-x", "-k", archive.path, unpacked.path])
+            try await run("/usr/bin/ditto", ["-x", "-k", archive.path, unpacked.path])
             guard let app = try fileManager.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: nil)
                 .first(where: { $0.pathExtension == "app" }),
                   let info = Bundle(url: app)?.infoDictionary else { throw UpdateError.malformed }
@@ -274,12 +303,14 @@ final class SoftwareUpdater: ObservableObject {
             guard let version = info["CFBundleShortVersionString"] as? String,
                   isNewer(version, than: currentVersion) else { throw UpdateError.malformed }
 
-            try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+            // On an ad-hoc signature this only proves the bundle is intact, not who built it.
+            try await run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
             // When this copy is signed by a developer team, the update must come from the same team.
             if let team = teamIdentifier(of: Bundle.main.bundleURL), teamIdentifier(of: app) != team {
                 throw UpdateError.identity
             }
-            _ = try? run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", app.path])
+            try? await run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", app.path])
+            try Task.checkCancellation()
             return app
         } catch {
             try? fileManager.removeItem(at: work)
@@ -287,43 +318,88 @@ final class SoftwareUpdater: ObservableObject {
         }
     }
 
-    private static func download(_ url: URL, to destination: URL, expectedSize: Int,
-                                 progress: @escaping @Sendable (Double?) -> Void) async throws {
+    private nonisolated static func download(_ url: URL, to destination: URL, expectedSize: Int,
+                                             progress: @escaping @Sendable (Double?) -> Void) async throws {
         var request = URLRequest(url: url)
         request.setValue("Clero/\(currentVersion)", forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 60
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw UpdateError.server((response as? HTTPURLResponse)?.statusCode ?? 0)
-        }
-        let total = response.expectedContentLength > 0 ? Int(response.expectedContentLength) : expectedSize
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: destination)
-        defer { try? handle.close() }
-        var buffer = Data()
-        buffer.reserveCapacity(1 << 16)
-        var received = 0
-        var reported = -1
-        for try await byte in bytes {
-            buffer.append(byte)
-            if buffer.count >= 1 << 16 {
-                try Task.checkCancellation()
-                try handle.write(contentsOf: buffer)
-                received += buffer.count
-                buffer.removeAll(keepingCapacity: true)
-                if total > 0 {
-                    let percent = min(100, received * 100 / total)
-                    if percent != reported {
-                        reported = percent
-                        progress(Double(percent) / 100)
-                    }
+        try Task.checkCancellation()
+        let transfer = ArchiveDownload(destination: destination, expectedSize: expectedSize, progress: progress)
+        let session = URLSession(configuration: .ephemeral, delegate: transfer, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let task = session.downloadTask(with: request)
+        do {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    transfer.continuation = continuation
+                    task.resume()
                 }
+            } onCancel: {
+                task.cancel()
             }
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
         }
-        if !buffer.isEmpty { try handle.write(contentsOf: buffer) }
     }
 
-    private static func sha256(of file: URL) throws -> String {
+    /// URLSession writes the file itself and reports progress; its callbacks arrive one at a time on the
+    /// session's serial delegate queue, which is what keeps the mutable state here safe.
+    private final class ArchiveDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        private let destination: URL
+        private let expectedSize: Int
+        private let progress: @Sendable (Double?) -> Void
+        /// Set before the task is resumed, read only once it has completed.
+        var continuation: CheckedContinuation<Void, Error>?
+        private var failure: Error?
+        private var moved = false
+        private var reported = -1
+
+        init(destination: URL, expectedSize: Int, progress: @escaping @Sendable (Double?) -> Void) {
+            self.destination = destination
+            self.expectedSize = expectedSize
+            self.progress = progress
+        }
+
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                        totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+            let total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : Int64(expectedSize)
+            guard total > 0 else { return }
+            let percent = Int(min(100, totalBytesWritten * 100 / total))
+            if percent != reported {
+                reported = percent
+                progress(Double(percent) / 100)
+            }
+        }
+
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+            // The temporary file is gone once this returns, so it has to be claimed here.
+            let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200 else {
+                failure = UpdateError.server(status)
+                return
+            }
+            do {
+                try FileManager.default.moveItem(at: location, to: destination)
+                moved = true
+            } catch {
+                failure = error
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error = error ?? failure {
+                continuation?.resume(throwing: error)
+            } else if moved {
+                continuation?.resume()
+            } else {
+                continuation?.resume(throwing: UpdateError.malformed)
+            }
+            continuation = nil
+        }
+    }
+
+    /// Hashed in 1 MB chunks so a large file is never held in memory at once.
+    nonisolated static func sha256(of file: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         var hasher = SHA256()
@@ -331,7 +407,7 @@ final class SoftwareUpdater: ObservableObject {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func teamIdentifier(of app: URL) -> String? {
+    private nonisolated static func teamIdentifier(of app: URL) -> String? {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code else { return nil }
         var info: CFDictionary?
@@ -340,17 +416,29 @@ final class SoftwareUpdater: ObservableObject {
         return values[kSecCodeInfoTeamIdentifier as String] as? String
     }
 
-    @discardableResult
-    private static func run(_ tool: String, _ arguments: [String]) throws -> Int32 {
+    /// Waits for the tool without parking a thread, and stops it when the update is cancelled.
+    private nonisolated static func run(_ tool: String, _ arguments: [String]) async throws {
+        try Task.checkCancellation()
         let task = Process()
         task.executableURL = URL(fileURLWithPath: tool)
         task.arguments = arguments
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
-        try task.run()
-        task.waitUntilExit()
-        guard task.terminationStatus == 0 else { throw UpdateError.tool((tool as NSString).lastPathComponent) }
-        return task.terminationStatus
+        let status: Int32 = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                task.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
+                do {
+                    try task.run()
+                } catch {
+                    task.terminationHandler = nil
+                    continuation.resume(throwing: error)
+                }
+            }
+        } onCancel: {
+            if task.isRunning { task.terminate() }
+        }
+        try Task.checkCancellation()
+        guard status == 0 else { throw UpdateError.tool((tool as NSString).lastPathComponent) }
     }
 
     private enum UpdateError: Error {
@@ -407,7 +495,7 @@ struct SoftwareUpdateSettings: View {
             }
             SettingsGroup(title: "检查") {
                 SettingsToggleRow(symbol: "clock.arrow.circlepath", title: "自动检查更新",
-                                  detail: "打开 Clero 时每天最多检查一次，有新版本时提醒你。",
+                                  detail: "Clero 运行期间每天最多检查一次，有新版本时提醒你。",
                                   isOn: $updater.checksAutomatically)
             }
         }
@@ -510,4 +598,7 @@ private extension SoftwareUpdater.Phase {
 extension Notification.Name {
     /// Asks Clero to close its sheets and quit; a plain terminate fails while a sheet is open.
     static let cleroQuitRequested = Notification.Name("local.clero.quitRequested")
+    /// Posted on the main thread when a requested quit does not go ahead (the user chose to keep a maintenance
+    /// batch running, or removal records still need saving). Restart requests are dropped on it.
+    static let cleroQuitCancelled = Notification.Name("local.clero.quitCancelled")
 }

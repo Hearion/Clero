@@ -9,8 +9,10 @@ struct PermissionStatus: Equatable {
     var fullDisk = false
     /// The trash assistant's own Full Disk Access. Nil when it cannot be read (TCC needs Full Disk Access too).
     var assistantFullDisk: Bool?
-    /// App Management, which lets Clero move other developers' apps to the Trash. Nil when unreadable: macOS
-    /// keeps it in the per-user privacy database, which even Full Disk Access cannot open on current releases.
+    /// App Management, which lets Clero move other developers' apps to the Trash. Read from the privacy
+    /// databases (TCC.db) like any app's permissions. Nil when it cannot be told: without Full Disk Access
+    /// nothing is read, and without a row a "not granted" needs both the per-user and the system database
+    /// to have opened. The user's own confirmation stands in then.
     var appManagement: Bool?
     /// The user said they turned App Management on. Cleared when a removal is refused for lack of it.
     var appManagementConfirmed = PermissionStatus.appManagementConfirmed
@@ -33,7 +35,7 @@ struct PermissionStatus: Equatable {
                                          for: Bundle.main.bundleIdentifier ?? "local.clero", at: Bundle.main.bundleURL,
                                          needsEveryStore: true)
             if let assistant = BackgroundAssistantService.bundleURL {
-                status.assistantFullDisk = grant("SystemPolicyAllFiles", for: "local.clero.trashassistant", at: assistant)
+                status.assistantFullDisk = grant("SystemPolicyAllFiles", for: BackgroundAssistantService.bundleIdentifier, at: assistant)
             }
         }
         status.assistant = BackgroundAssistantService.status
@@ -234,19 +236,11 @@ struct PermissionSetupSheet: View {
 
     // MARK: Actions
 
-    private func state(_ granted: Bool?) -> PermissionState {
-        switch granted {
-        case true?: return .granted
-        case false?: return .missing
-        case nil: return .unknown
-        }
-    }
-
     private func refresh() {
         Task.detached(priority: .userInitiated) {
             let latest = PermissionStatus.read()
             await MainActor.run {
-                withAnimation(.easeOut(duration: 0.2)) { status = latest }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { status = latest }
                 PermissionDragPanel.shared.update(pane: "AllFiles", title: "完全磁盘访问权限", targets: fullDiskTargets)
                 PermissionDragPanel.shared.update(pane: "AppBundles", title: "App 管理", targets: appManagementTargets)
             }
@@ -267,7 +261,7 @@ struct PermissionSetupSheet: View {
 }
 
 /// One permission: tile, name, why Clero needs it, its state and the button that goes to the right place.
-enum PermissionState { case granted, missing, optional, unknown }
+enum PermissionState { case granted, missing, unknown }
 
 struct PermissionRow<Detail: View, Actions: View>: View {
     typealias State = PermissionState
@@ -316,8 +310,6 @@ struct PermissionRow<Detail: View, Actions: View>: View {
                 .foregroundStyle(Theme.success)
         case .missing:
             Text("未开启").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accentText)
-        case .optional:
-            Text("未开启").font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
         case .unknown:
             Text("需确认").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accentText)
         }

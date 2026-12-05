@@ -33,7 +33,9 @@ private actor MaintenanceRunner {
             case .spotlight:
                 result = try await command("/usr/bin/mdutil", ["-E", "/"], timeout: 60)
             case .permissions:
-                result = try await command("/usr/sbin/diskutil", ["resetUserPermissions", "/", String(userID)], timeout: 600)
+                // Walks the whole home folder; stopping it part-way on a large one leaves the repair half done.
+                result = try await command("/usr/sbin/diskutil", ["resetUserPermissions", "/", String(userID)],
+                                           timeout: 2 * 60 * 60)
             }
             return (result.status, detail(result))
         } catch {

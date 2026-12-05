@@ -85,7 +85,7 @@ struct PreferencesView: View {
                     case .diskAccess: page("磁盘访问权限", "Clero 需要读取受保护的文件夹，才能找全关联文件和废纸篓中的项目。") {
                         DiskAccessSettings()
                     }
-                    case .updates: page("软件更新", "Clero 从 GitHub 发布页获取新版本，下载后校验签名再替换。") {
+                    case .updates: page("软件更新", "Clero 从 GitHub 发布页获取新版本，下载后检查文件完整、标识符一致且版本更新，再替换；用 Developer ID 签名的版本还会核对 Team ID。") {
                         SoftwareUpdateSettings()
                     }
                     case .advanced: advanced
@@ -260,7 +260,7 @@ struct PreferencesView: View {
     private var removal: some View {
         page("移除", "选择移除后的去处，以及移除前后的提示。") {
             SettingsGroup(title: "移除方式",
-                          footnote: store.preferences.removal == .trash ? "移到废纸篓的项目可以在「移除历史」中恢复。"
+                          footnote: store.preferences.removal == .trash ? "移到废纸篓的项目可以在“移除历史”中恢复。"
                             : "永久删除后无法恢复，请谨慎使用。") {
                 ForEach(OrganizerRemoval.allCases) { option in
                     let selected = store.preferences.removal == option
@@ -555,15 +555,11 @@ struct DiskAccessSettings: View {
         checkAccess()
     }
 
+    /// Reads the Trash on every mounted volume, which can stall on a slow or sleeping disk.
     private func checkAccess() {
-        access = TrashFolderWatcher.checkAccess()
-    }
-
-    private func homeTrashText(_ home: TrashFolderWatcher.AccessReport.Home) -> String {
-        switch home {
-        case .readable: return "可读取"
-        case .missing: return "尚无废纸篓文件夹"
-        case .unavailable: return "无法读取"
+        Task.detached(priority: .userInitiated) {
+            let report = TrashFolderWatcher.checkAccess()
+            await MainActor.run { access = report }
         }
     }
 }

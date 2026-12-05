@@ -85,7 +85,7 @@ struct ApplicationPermissionsPane: View {
             Button("撤销", role: .destructive) { Task { await revoke() } }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("为「\(app.name)」清除\(request.map { $0.category.title }.joined(separator: "、"))的授权。应用下次访问时，macOS 可能再次询问。")
+            Text("为“\(app.name)”清除\(request.map { $0.category.title }.joined(separator: "、"))的授权。应用下次访问时，macOS 可能再次询问。")
         }
     }
 
@@ -161,7 +161,7 @@ struct ApplicationPermissionsPane: View {
     private func revoke() async {
         guard !changing, subject.canReset,
               FileIdentity(app.path) == app.identity,
-              Bundle(url: app.path)?.bundleIdentifier == app.bundleID else {
+              BundleInfo.identifier(at: app.path) == app.bundleID else {
             feedback = "应用位置或标识符已变化。"
             return
         }

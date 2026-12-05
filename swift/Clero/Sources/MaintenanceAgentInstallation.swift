@@ -104,6 +104,15 @@ struct MaintenanceAgentInstallation {
         return SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures), requirement) == errSecSuccess
     }
 
+    /// Whether the root helper on disk is byte for byte the one sealed into this build.
+    var installedHelperMatchesBuild: Bool {
+        #if CLERO_PACKAGED_AGENT
+        return (try? SoftwareUpdater.sha256(of: URL(fileURLWithPath: Self.installedHelper))) == MaintenanceAgentBuildSeal.sha256
+        #else
+        return false
+        #endif
+    }
+
     func install() async throws {
         #if CLERO_PACKAGED_AGENT
         let manifest: [String: Any] = [

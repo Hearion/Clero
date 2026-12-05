@@ -7,7 +7,7 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 # The fixture lives outside the project: a new volume mounted below a protected folder such as
 # ~/Desktop cannot use its Trash.
 fixture_root="$HOME/Library/Caches/clero-tests"
-mkdir -p "$fixture_root"
+mkdir -p "$fixture_root" build/test-module-cache
 fixture=$(mktemp -d "$fixture_root/browser-extension-tests.XXXXXX")
 mount="$fixture/volume"
 mounted=0
@@ -32,7 +32,7 @@ sources=("${(@)sources:#*/Sources/Main.swift}")
 xcrun --sdk macosx clang -isysroot "$sdk" -Wno-deprecated-declarations \
     -c "$source_dir/Native/StartupLoginBridge.c" -o "$fixture/bridge.o"
 xcrun --sdk macosx swiftc -sdk "$sdk" -parse-as-library -whole-module-optimization \
-    -module-cache-path "$fixture/module-cache" -framework CoreServices -I "$source_dir/Native" \
+    -module-cache-path "$PWD/build/test-module-cache" -framework CoreServices -I "$source_dir/Native" \
     "${sources[@]}" "$fixture/Main.swift" tools/browser-extension-tests.swift "$fixture/bridge.o" -o "$fixture/test"
 hdiutil create -size 48m -fs HFS+ -volname "CleroSafari-${fixture##*.}" "$fixture/volume.dmg" >/dev/null
 hdiutil attach -nobrowse -owners on -mountpoint "$mount" "$fixture/volume.dmg" >/dev/null

@@ -12,7 +12,12 @@ struct DirectoryEntry: Identifiable, Sendable {
     var name: String { url.lastPathComponent }
     var canQuickLook: Bool { !isLink && (isRegularFile || isDirectory) }
 
-    static func readContents(of directory: URL, expectedIdentity: FileIdentity? = nil) throws -> [Self] {
+    /// The most entries a listing shows. A large folder would otherwise be walked to its last descendant.
+    static let listingLimit = 500
+
+    /// Returns one entry more than `limit` when the folder holds more, so the caller can say so.
+    static func readContents(of directory: URL, expectedIdentity: FileIdentity? = nil,
+                             limit: Int = listingLimit) throws -> [Self] {
         guard let identity = FileIdentity(directory), identity.isDirectory,
               expectedIdentity == nil || expectedIdentity == identity,
               try directory.resourceValues(forKeys: [.isPackageKey]).isPackage != true else {
@@ -35,6 +40,7 @@ struct DirectoryEntry: Identifiable, Sendable {
                              isRegularFile: values.isRegularFile == true)
             if entry.isPackage || entry.isLink { enumerator.skipDescendants() }
             contents.append(entry)
+            if contents.count > limit { break }
         }
         if let rootError { throw rootError }
         guard FileIdentity(directory) == identity else { throw CocoaError(.fileReadUnknown) }
@@ -82,7 +88,14 @@ struct DirectoryDisclosure<Label: View>: View {
                 Text("空文件夹").font(.caption).foregroundStyle(Theme.inkTertiary).padding(.top, 4)
             } else {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(entries) { entry in DirectoryEntryRow(entry: entry, showsPath: showsPaths) }
+                    ForEach(entries.prefix(DirectoryEntry.listingLimit)) { entry in
+                        DirectoryEntryRow(entry: entry, showsPath: showsPaths)
+                    }
+                    if entries.count > DirectoryEntry.listingLimit {
+                        Text("仅显示前 \(DirectoryEntry.listingLimit) 项，其余项目可在访达中查看。")
+                            .font(.caption).foregroundStyle(Theme.inkTertiary)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                    }
                 }
                 .padding(.vertical, 3)
                 .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.inset))

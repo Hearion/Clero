@@ -22,7 +22,7 @@ final class TrashAssistantDelegate: NSObject, NSApplicationDelegate {
     private var pending: [RemovalTarget: AppRemovalReview.Input] = [:]
     private var inspection: Task<Void, Never>?
     private var offers: [TrashReviewOffer] = []
-    private var panel: NSPanel?
+    private var panel: TrashNoticePanel?
     private var handoffFailed = false
     private var handingOff = false
 
@@ -81,7 +81,7 @@ final class TrashAssistantDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         let quit = menu.addItem(withTitle: "退出后台助手", action: #selector(quitAssistant), keyEquivalent: "")
         quit.target = self
-        quit.toolTip = "下次登录时会重新启动。要彻底关闭，请在 Clero 设置的“提醒与助手”中关闭后台助手。"
+        quit.toolTip = "下次登录时会重新启动。要彻底停用，请在 Clero 设置的“提醒与助手”中停用后台助手。"
         // Attach the menu only for this click so the system places it like any other menu bar menu,
         // then detach it so a left click goes back to the item's own action.
         statusItem?.menu = menu
@@ -200,7 +200,7 @@ final class TrashAssistantDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateAccessHint(unavailable: Bool) {
-        statusItem?.button?.toolTip = unavailable ? "后台助手无法读取部分废纸篓。请检查磁盘访问权限。" : nil
+        statusItem?.button?.toolTip = unavailable ? "后台助手无法读取部分废纸篓。请检查磁盘访问权限。" : "Clero 后台助手"
     }
 
     private func updateExcludedIdentities(_ rules: [OrganizerExclusion], preservingPrevious: Bool) {
@@ -294,7 +294,9 @@ final class TrashAssistantDelegate: NSObject, NSApplicationDelegate {
 
     private nonisolated static func inspect(_ requests: [AppRemovalReview.Input], preferences: OrganizerPreferences,
                                             excluded: Set<FileIdentity>) -> [TrashReviewOffer] {
-        guard !Task.isCancelled, let history = try? RemovalHistory.standard.load() else { return [] }
+        guard !Task.isCancelled else { return [] }
+        // An unreadable history hides nothing: the reminders still appear, as they do in Clero itself.
+        let history = (try? RemovalHistory.standard.load()) ?? []
         let trashed = Dictionary(grouping: history.filter { !$0.restored }.compactMap(\.trashed), by: \.identity)
         let inputs = requests.filter { input in
             let target = input.target
@@ -306,6 +308,9 @@ final class TrashAssistantDelegate: NSObject, NSApplicationDelegate {
         guard !inputs.isEmpty else { return [] }
 
         guard !Task.isCancelled else { return [] }
+        // Clero passes its scanned apps here so files another installed app still uses are left out. The
+        // assistant has no scan and a full one is too slow to run for a reminder, so its count is an upper
+        // bound. The review Clero opens from the reminder is the authoritative one.
         let review = Scanner.shared.removalReview(for: inputs, origin: .trash, installed: [])
         return review.groups.compactMap { group in
             let items = group.items.filter { item in
@@ -372,68 +377,12 @@ final class TrashAssistantDelegate: NSObject, NSApplicationDelegate {
             panel?.orderOut(nil)
             return
         }
-        let size = NSSize(width: 370, height: 224)
-        let notice = panel ?? NSPanel(contentRect: NSRect(origin: .zero, size: size),
-                                     styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
-        if panel == nil {
-            notice.title = "废纸篓提醒"
-            notice.isFloatingPanel = true
-            notice.level = .floating
-            notice.becomesKeyOnlyIfNeeded = true
-            notice.hidesOnDeactivate = false
-            notice.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-            panel = notice
-        }
-        notice.contentView = NSHostingView(rootView: TrashAssistantNotice(
-            offers: offers, handoffFailed: handoffFailed, handingOff: handingOff,
-            dismiss: { [weak self] in self?.clearNotice() }, review: { [weak self] in self?.reviewOffers() }
-        ).frame(width: size.width, height: size.height).noFocusRing())
+        let notice = panel ?? TrashNoticePanel()
+        panel = notice
+        notice.show(offers: offers, note: handoffFailed ? "Clero 未接收检查请求，请重试。" : nil, canReview: !handingOff,
+                    dismiss: { [weak self] in self?.clearNotice() }, review: { [weak self] in self?.reviewOffers() })
         guard !notice.isVisible else { return }
-        let cursor = NSEvent.mouseLocation
-        if let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) }) ?? NSScreen.main {
-            let frame = screen.visibleFrame
-            notice.setFrameTopLeftPoint(NSPoint(x: frame.maxX - notice.frame.width - 18, y: frame.maxY - 18))
-        }
+        notice.moveNearPointer()
         notice.orderFrontRegardless()
-    }
-}
-
-private struct TrashAssistantNotice: View {
-    let offers: [TrashReviewOffer]
-    let handoffFailed: Bool
-    let handingOff: Bool
-    let dismiss: () -> Void
-    let review: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("\(offers.count) 个应用已移到废纸篓", systemImage: "trash").font(.headline)
-            Text("这些应用仍有关联文件。").foregroundStyle(.secondary)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(offers) { offer in
-                        HStack(spacing: 10) {
-                            Text(offer.name).lineLimit(1).truncationMode(.middle)
-                            Spacer()
-                            Text("\(offer.itemCount) 项 · \(humanSize(offer.bytes))")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .padding(.trailing, 4)
-            }
-            if handoffFailed {
-                Text("Clero 未接收检查请求，请重试。").font(.caption).foregroundStyle(.secondary)
-            }
-            Divider()
-            HStack {
-                Spacer()
-                Button("忽略", action: dismiss)
-                Button("检查关联文件", action: review)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(handingOff)
-            }
-        }
-        .padding(16)
     }
 }

@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 SOURCE_DIR=swift/Clero
 INVENTORY_SOURCE=${1:-$SOURCE_DIR/Sources/DefaultApplicationInventory.swift}
 SDK=$(xcrun --sdk macosx --show-sdk-path)
-mkdir -p build/default-application-module-cache
+mkdir -p build/test-module-cache
 FIXTURES=$(mktemp -d "$PWD/build/.default-application-tests.XXXXXX")
 trap 'find "$FIXTURES" -depth -delete' EXIT
 
@@ -15,7 +15,7 @@ sources=("${(@)sources:#*/Sources/Main.swift}")
 sources=("${(@)sources:#*/Sources/DefaultApplicationInventory.swift}")
 xcrun --sdk macosx clang -isysroot "$SDK" -Wno-deprecated-declarations \
     -c "$SOURCE_DIR/Native/StartupLoginBridge.c" -o "$FIXTURES/bridge.o"
-xcrun --sdk macosx swiftc -sdk "$SDK" -parse-as-library -module-cache-path "$PWD/build/default-application-module-cache" \
+xcrun --sdk macosx swiftc -sdk "$SDK" -parse-as-library -module-cache-path "$PWD/build/test-module-cache" \
     -framework CoreServices -I "$SOURCE_DIR/Native" "${sources[@]}" "$FIXTURES/Main.swift" \
     "$INVENTORY_SOURCE" tools/default-application-inventory-tests.swift "$FIXTURES/bridge.o" -o "$FIXTURES/test"
 "$FIXTURES/test" "$FIXTURES"

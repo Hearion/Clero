@@ -23,7 +23,9 @@ final class MaintenanceAgentClient {
         let installation = try MaintenanceAgentInstallation(userID: userID)
         let existing = MaintenanceAgentClient(requirement: installation.agentRequirement)
         let version = try? await existing.ping()
-        if version == MaintenanceAgentService.version { return existing }
+        // A Team ID requirement keeps matching across releases, so an answering helper is not proof that it is
+        // the one this build ships.
+        if version == MaintenanceAgentService.version, installation.installedHelperMatchesBuild { return existing }
         if version == nil, installation.hasCurrentConfiguration {
             throw CommandFailure("Clero 维护代理当前无法连接。请在“系统设置 → 通用 → 登录项与扩展”中检查后台项目状态。")
         }
@@ -52,7 +54,8 @@ final class MaintenanceAgentClient {
 
     private func ping() async throws -> Int32 {
         let expiration = DispatchWorkItem { [connection] in connection.invalidate() }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5, execute: expiration)
+        // launchd starts the helper on demand, which can take several seconds on a busy Mac.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15, execute: expiration)
         defer { expiration.cancel() }
         return try await withCheckedThrowingContinuation { continuation in
             guard let proxy = connection.remoteObjectProxyWithErrorHandler({ continuation.resume(throwing: $0) })

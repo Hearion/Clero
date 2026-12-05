@@ -443,17 +443,40 @@ struct RemovalHistory {
         }
     }
 
-    func clear(day: DateInterval?) throws -> [RemovalEntry] {
-        try update { entries in
+    /// Checks what a save needs (the lock, a readable archive, a writable folder) without rewriting the file.
+    func verifyWritable() throws -> [RemovalEntry] {
+        try withArchiveLock {
+            let entries = try read()
+            guard access(path.deletingLastPathComponent().path, W_OK) == 0 else {
+                throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: path.path])
+            }
+            return entries
+        }
+    }
+
+    /// Records whose cross-volume restore cannot be closed now, such as one whose Trash volume is not mounted,
+    /// stay in the history and are counted in `kept`. Throws only when nothing could be cleared.
+    func clear(day: DateInterval?) throws -> (entries: [RemovalEntry], kept: Int) {
+        var kept = Set<UUID>()
+        var failure: Error?
+        let entries = try update { entries in
             func includes(_ entry: RemovalEntry) -> Bool {
                 guard let day else { return true }
                 return entry.date >= day.start && entry.date < day.end
             }
             for entry in entries where includes(entry) {
-                try entry.crossVolumeRestore?.prepareToClear(original: entry.original, trashed: entry.trashed)
+                do {
+                    try entry.crossVolumeRestore?.prepareToClear(original: entry.original, trashed: entry.trashed)
+                } catch {
+                    kept.insert(entry.id)
+                    if failure == nil { failure = error }
+                }
             }
-            entries.removeAll(where: includes)
+            let count = entries.count
+            entries.removeAll { includes($0) && !kept.contains($0.id) }
+            if entries.count == count, let failure { throw failure }
         }
+        return (entries, kept.count)
     }
 
     func restore(_ entry: RemovalEntry, using dock: DockPreferences) throws -> RemovalTarget? {

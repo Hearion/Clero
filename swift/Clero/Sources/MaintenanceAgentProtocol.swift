@@ -2,7 +2,7 @@ import Foundation
 
 enum MaintenanceAgentService {
     static let name = "local.clero.maintenance"
-    static let version: Int32 = 1
+    static let version: Int32 = 2
 
     enum Operation: String {
         case dns, spotlight, permissions

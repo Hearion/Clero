@@ -2,7 +2,7 @@ import Foundation
 import ServiceManagement
 
 enum BackgroundAssistantService {
-    private static let bundleIdentifier = "local.clero.trashassistant"
+    static let bundleIdentifier = "local.clero.trashassistant"
     private static let infoKey = "OrganizerTrashAssistant"
 
     static var isHelperProcess: Bool {

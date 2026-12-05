@@ -127,6 +127,9 @@ struct ExtensionsPane: View {
         let count = sections.reduce(0) { $0 + $1.items.count }
         let visibleRows = sections.filter { $0.title.map(collapsed.contains) != true }.flatMap(\.items)
         let visibleIDs = visibleRows.map(\.id)
+        // Read once per update: every row needs both, and each lookup is too slow to repeat per row.
+        let sort = store.extensionSort
+        let browsers = browserApplications(for: sections)
         WorkspaceSplit {
             VStack(spacing: 0) {
                 PaneBar(title: store.extensionCategory?.rawValue ?? "全部扩展", count: count.formatted()) {
@@ -142,12 +145,12 @@ struct ExtensionsPane: View {
                             ForEach(sections) { section in
                                 if let title = section.title {
                                     Section {
-                                        if !collapsed.contains(title) { ForEach(section.items) { extensionRow($0) } }
+                                        if !collapsed.contains(title) { ForEach(section.items) { extensionRow($0, sort: sort, browsers: browsers) } }
                                     } header: {
                                         sectionHeader(title)
                                     }
                                 } else {
-                                    ForEach(section.items) { extensionRow($0) }
+                                    ForEach(section.items) { extensionRow($0, sort: sort, browsers: browsers) }
                                 }
                             }
                         }
@@ -164,7 +167,7 @@ struct ExtensionsPane: View {
                 PaneBar(title: "扩展详情") {}
                 WorkspaceRule()
                 if let item = visibleRows.first(where: { $0.id == selectedID }) {
-                    extensionDetails(item).id(item.id).selectionReveal(item.id)
+                    extensionDetails(item, browsers: browsers).id(item.id).selectionReveal(item.id)
                 } else {
                     EmptyState(symbol: "puzzlepiece.extension", title: "选择一个扩展",
                                message: "查看它的来源、状态和管理选项。")
@@ -262,11 +265,22 @@ struct ExtensionsPane: View {
         .accessibilityValue(closed ? "已折叠" : "已展开")
     }
 
-    private func extensionRow(_ item: ExtensionRecord) -> some View {
+    private typealias BrowserApplications = [ExtensionRecord.Browser.Product: URL]
+
+    private func browserApplications(for sections: [ExtensionSection]) -> BrowserApplications {
+        var applications: BrowserApplications = [:]
+        for product in Set(sections.flatMap(\.items).compactMap { $0.browser?.product }) {
+            applications[product] = NSWorkspace.shared.urlForApplication(withBundleIdentifier: product.bundleID)
+        }
+        return applications
+    }
+
+    private func extensionRow(_ item: ExtensionRecord, sort: ExtensionSort,
+                              browsers: BrowserApplications) -> some View {
         let selection = Binding(get: { store.selectedExtensionIDs.contains(item.id) },
                                 set: { store.setExtensionsChecked($0, items: [item]) })
         let removable = store.canRemoveExtension(item)
-        let title = store.extensionSort == .kind ? item.name : item.displayName
+        let title = sort == .kind ? item.name : item.displayName
         return HStack(spacing: 8) {
             if removable {
                 CheckBox(isOn: selection, label: "选择\(item.name)")
@@ -300,19 +314,19 @@ struct ExtensionsPane: View {
         .modifier(FileInspectionRow(url: item.browser?.containingApp ?? item.path, removal: removable ? selection : nil,
                                     handlesListKeys: isInventoryFocused && selectedID == item.id) {
             Divider()
-            managementButton(item)
+            managementButton(item, browsers: browsers)
             Button("添加到排除列表") { store.preferences.addExclusions([item.path], in: .applications) }
             if removable { Button("预览移除…") { store.removeExtension(item) } }
         })
     }
 
-    private func extensionDetails(_ item: ExtensionRecord) -> some View {
+    private func extensionDetails(_ item: ExtensionRecord, browsers: BrowserApplications) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 19) {
                 extensionSummary(item)
                 extensionLocation(item)
                 FlowRow(spacing: 8) {
-                    managementButton(item).buttonStyle(WorkspaceButtonStyle(prominent: true))
+                    managementButton(item, browsers: browsers).buttonStyle(WorkspaceButtonStyle(prominent: true))
                     if store.newestExtensionIDs.contains(item.id) {
                         Button("标记为已查看") { store.markExtensionsSeen([item]) }
                     }
@@ -411,9 +425,8 @@ struct ExtensionsPane: View {
         item.browser?.product != .safari || (item.browser?.isLegacySafariArchive == true && item.size > 0)
     }
 
-    @ViewBuilder private func managementButton(_ item: ExtensionRecord) -> some View {
-        if let browser = item.browser, !browser.isLegacySafariArchive,
-           let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.product.bundleID) {
+    @ViewBuilder private func managementButton(_ item: ExtensionRecord, browsers: BrowserApplications) -> some View {
+        if let browser = item.browser, !browser.isLegacySafariArchive, let app = browsers[browser.product] {
             Button(browser.product == .safari ? "打开 Safari" : "在浏览器中管理") {
                 openManagement(errorTitle: "无法打开浏览器") { try await browser.openManagement(at: app) }
             }
@@ -426,7 +439,7 @@ struct ExtensionsPane: View {
 
     private func managementHint(for product: ExtensionRecord.Browser.Product) -> String {
         switch product {
-        case .safari: return "在 Safari 的「设置 › 扩展」中管理"
+        case .safari: return "在 Safari 的“设置 › 扩展”中管理"
         case .opera: return "在 Opera 的扩展页面中管理"
         case .chrome: return "在此个人资料中打开 Chrome 扩展页面"
         case .firefox: return "在此个人资料中打开 Firefox 扩展页面"

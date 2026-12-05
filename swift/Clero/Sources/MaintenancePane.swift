@@ -44,7 +44,7 @@ extension MaintenanceTask {
         switch self {
         case .ram, .dns: return "几秒钟"
         case .storage, .snapshots: return "最多 10 分钟"
-        case .permissions: return "几分钟"
+        case .permissions: return "几分钟，个人文件夹很大时更久"
         case .mail: return "取决于邮件数量"
         case .spotlight: return "提交只需几秒，重建在后台进行"
         }
@@ -433,7 +433,7 @@ struct MaintenancePane: View {
         var lines = tasks.compactMap(\.caution)
         if tasks.contains(where: \.requiresAdministrator) {
             lines.append(agentInstalled
-                ? "需要管理员权限的任务由维护代理执行。Clero 更新或重新构建后，macOS 会再要求授权一次。"
+                ? "需要管理员权限的任务由维护代理执行。Clero 更新或重新构建后，macOS 可能会再要求授权一次。"
                 : "macOS 会要求授权安装 Clero 维护代理，之后的维护会复用它。")
         }
         return lines.isEmpty ? "任务会按顺序运行，完成后显示每项结果。" : lines.joined(separator: "\n")

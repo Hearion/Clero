@@ -31,7 +31,6 @@ struct AppPermissionCategory: Identifiable, Hashable {
         .init("AddressBook", "通讯录", "Contacts", reset: "AddressBook"),
         .init("Calendar", "日历", "Calendars", reset: "Calendar"),
         .init("Reminders", "提醒事项", "Reminders", reset: "Reminders"),
-        .init("Location", "定位服务", "Location"),
         .init("MediaLibrary", "媒体资料库", "Media", reset: "MediaLibrary"),
         .init("Accessibility", "辅助功能", "Accessibility", reset: "Accessibility"),
         .init("ListenEvent", "输入监控", "ListenEvent", reset: "ListenEvent"),
@@ -68,7 +67,7 @@ struct AppPermissionSubject: Hashable {
 
     var executablePaths: [String] {
         let paths = bundles.flatMap { bundle in
-            [bundle, Bundle(url: bundle)?.executableURL].compactMap { $0 }
+            [bundle, BundleInfo.executableURL(at: bundle)].compactMap { $0 }
         }
         return Set(paths.flatMap { [$0.path, $0.standardizedFileURL.resolvingSymlinksInPath().path] }).sorted()
     }

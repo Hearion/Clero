@@ -89,6 +89,9 @@ make_icns "$SOURCE_DIR/AssistantIcon.png" "$TRASH_ASSISTANT/Contents/Resources/A
 # Privacy grants such as Full Disk Access are tied to the designated requirement. An ad-hoc signature's
 # default requirement is the build's hash, so every rebuild silently lost the grant. Local builds therefore
 # pin the requirement to the bundle identifier; set CLERO_SIGN_IDENTITY to sign with a real certificate.
+# Caveat: an identifier is not an identity. Any local process that signs itself ad hoc with the same bundle
+# identifier satisfies this requirement and inherits Clero's grants, Full Disk Access included. That is a
+# trade-off for local builds only; sign anything you distribute with a Developer ID.
 sign_bundle() {
     if [[ "$SIGN_IDENTITY" == "-" ]]; then
         codesign --force --options runtime --sign - -r="designated => identifier \"$2\"" "$1"

@@ -108,26 +108,27 @@ extension Scanner {
 
         return firefoxProfiles(in: root, onScanError: onScanError).flatMap { profile in
             let path = profile.target.url
-            let cached = firefoxAddons(path.appendingPathComponent("addons.json"))
+            // extensions.json is the list of what is installed. addons.json only caches the store's
+            // descriptions, so it misses add-ons installed from a file and can name ones that are gone.
             let installed = firefoxAddons(path.appendingPathComponent("extensions.json"))
-            let states = installed.reduce(into: [String: Bool]()) { states, addon in
-                if let id = addon["id"] as? String, let enabled = addon["active"] as? Bool,
-                   addon["visible"] as? Bool != false {
-                    states[id] = enabled
+            let storeNames = firefoxAddons(path.appendingPathComponent("addons.json"))
+                .reduce(into: [String: String]()) { names, addon in
+                    if let id = addon["id"] as? String, names[id] == nil { names[id] = extensionName(addon["name"]) }
                 }
-            }
             let directory = path.appendingPathComponent("extensions")
             var seen = Set<URL>()
-            return cached.compactMap { addon -> ExtensionRecord? in
-                guard let id = addon["id"] as? String, !id.isEmpty, id != ".", id != "..",
-                      !id.contains("/"), !id.contains("\0"),
-                      let name = extensionName(addon["name"]) else { return nil }
+            return installed.compactMap { addon -> ExtensionRecord? in
+                guard addon["location"] as? String == "app-profile", addon["type"] as? String == "extension",
+                      let id = addon["id"] as? String, !id.isEmpty, id != ".", id != "..",
+                      !id.contains("/"), !id.contains("\0") else { return nil }
+                let name = extensionName((addon["defaultLocale"] as? [String: Any])?["name"]) ?? storeNames[id] ?? id
                 let candidate = directory.appendingPathComponent("\(id).xpi", isDirectory: false)
                 guard candidate.resolvingSymlinksInPath().path == candidate.path,
                       (try? candidate.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
                       seen.insert(candidate).inserted else { return nil }
+                let enabled = addon["visible"] as? Bool != false ? addon["active"] as? Bool : nil
                 let browser = ExtensionRecord.Browser(product: .firefox, context: profile.name, page: page,
-                                                      enabled: states[id], profile: profile.target)
+                                                      enabled: enabled, profile: profile.target)
                 return ExtensionRecord(name: name, path: candidate, kind: .browser,
                                        size: allocatedSize(candidate), browser: browser)
             }
@@ -150,11 +151,11 @@ extension Scanner {
                 return entries.compactMap { path in
                     guard path.pathExtension == "appex", let values = try? path.resourceValues(forKeys: keys),
                           values.isDirectory == true, values.isSymbolicLink == false,
-                          let bundle = Bundle(url: path),
-                          let info = bundle.infoDictionary?["NSExtension"] as? [String: Any],
+                          let bundle = BundleInfo.read(at: path),
+                          let info = bundle["NSExtension"] as? [String: Any],
                           let point = info["NSExtensionPointIdentifier"] as? String, point.hasPrefix("com.apple.Safari."),
                           let name = localizedAppName(path, keys: ["CFBundleDisplayName"])
-                            ?? extensionName(bundle.object(forInfoDictionaryKey: "CFBundleDisplayName")) else { return nil }
+                            ?? extensionName(bundle["CFBundleDisplayName"]) else { return nil }
                     return ExtensionRecord(name: name, path: path, kind: .browser, size: 0, browser: browser)
                 }
             }

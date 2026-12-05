@@ -97,7 +97,7 @@ struct RemainsOrigin: Hashable {
         switch domain {
         case Self.brokenAliases: return "损坏的别名"
         case "com.macpaw.cleanmymac4": return "CleanMyMac X"
-        case "io.sentry": return "Io"
+        case "io.sentry": return "Sentry"
         default: break
         }
         let parts = domain.split(separator: ".")
@@ -230,8 +230,8 @@ struct RemainsSection: Identifiable {
         case .newest:
             let previous = groups.filter { !newest.contains($0.id) }
             let added = groups.filter { newest.contains($0.id) }
-            return sections(previous) { fileSizeRangeTitle($0.size) }
-                + (added.isEmpty ? [] : [Self(title: "最新项目", groups: added)])
+            return (added.isEmpty ? [] : [Self(title: "最新项目", groups: added)])
+                + sections(previous) { fileSizeRangeTitle($0.size) }
         case .standard(.sizeAsc), .standard(.sizeDesc):
             return sections(groups) { fileSizeRangeTitle($0.size) }
         case .standard(.dateAsc), .standard(.dateDesc):
@@ -400,7 +400,7 @@ struct RemainsPane: View {
                                 ForEach(Array(files.enumerated()), id: \.element.id) { index, file in
                                     if index > 0 { Divider() }
                                     if file.isDirectory && file.counts.total > 1 {
-                                        DirectoryDisclosure(url: file.path) { fileRow(file) }
+                                        DirectoryDisclosure(url: file.path, showsPaths: true) { fileRow(file) }
                                     } else {
                                         fileRow(file)
                                     }

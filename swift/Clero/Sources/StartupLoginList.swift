@@ -56,7 +56,7 @@ struct StartupLoginItem {
         let identifier = url?.absoluteString ?? id.map { "登录项 \($0)" } ?? registration.name
         let key = id.map { "login|\($0)" } ?? "disabled-login|\(identifier)"
         return StartupRecord(name: registration.name, identifier: identifier, path: url?.isFileURL == true ? url : nil,
-            kind: .userLogin, enabled: id != nil, running: nil, program: url?.absoluteString,
+            kind: .userLogin, enabled: id != nil, running: nil, program: url.map { $0.isFileURL ? $0.path : $0.absoluteString },
             owner: nil, action: .login(self), key: key)
     }
 }

@@ -33,18 +33,23 @@ jobs:
 
       - name: Use the newest Xcode on the runner
         run: |
-          XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          # Prefer a released Xcode; a beta or release candidate is only used when nothing else is installed.
+          XCODE=$(ls -d /Applications/Xcode*.app | grep -viE 'beta|rc|candidate' | sort -V | tail -1 || true)
+          if [[ -z "$XCODE" ]]; then XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -1); fi
           sudo xcode-select -s "$XCODE"
           xcodebuild -version
           xcrun swiftc --version
 
       - name: Stamp version
         id: version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+          # A manual run always uses the typed version, even when started from a tag.
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="${{ github.event.inputs.version }}"
+            VERSION="$INPUT_VERSION"
           fi
           if ! [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
             echo "::error::版本号必须是 1.2 或 1.2.3 这样的格式，当前是 '$VERSION'"
@@ -60,6 +65,8 @@ jobs:
 
       # Optional Developer ID signing. Without these secrets the build is signed ad hoc with its
       # designated requirement pinned to the bundle identifier, which keeps Full Disk Access across updates.
+      # The cost: that requirement is no identity. Any local process that signs itself ad hoc with the same
+      # identifier satisfies it and inherits the grant. Configure Developer ID signing for anything distributed.
       - name: Import signing certificate
         if: ${{ env.HAS_CERTIFICATE == 'true' }}
         env:
@@ -130,7 +137,8 @@ jobs:
           path: dist/*
 
       - name: Publish GitHub Release
-        if: ${{ github.ref_type == 'tag' }}
+        # Only a tag push publishes; a manual run started from a tag only packages.
+        if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

@@ -219,7 +219,6 @@ enum OrganizerScanLocations {
         "/Library/Application Support/Google/GoogleUpdater",
     ]
     static let applicationIndexRoots = ["~", "/Applications", "/System/Applications"]
-    static var indexedFolders: [String] { applicationIndexRoots.map { "\($0)（Spotlight）" } }
 
     static func expand(_ path: String) -> String {
         OrganizerPreferences.canonical(URL(fileURLWithPath: (path as NSString).expandingTildeInPath))

@@ -1,6 +1,6 @@
 // Renders the disk image window background at 1x and 2x.
 // Usage: swift dmg-background.swift <output.tiff>
-// The layout matches dmg-settings.py: a 640 × 420 window, Clero at (176, 212), Applications at (464, 212).
+// The layout matches make-dmg.sh: a 640 × 420 window, Clero at (176, 212), Applications at (464, 212).
 import AppKit
 
 let width: CGFloat = 640, height: CGFloat = 420
@@ -15,7 +15,7 @@ func render(scale: CGFloat) -> NSBitmapImageRep {
                                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
     rep.size = NSSize(width: width, height: height)
     NSGraphicsContext.saveGraphicsState()
-    // A flipped context so the drawing reads top-down like the Finder coordinates in dmg-settings.py.
+    // A flipped context so the drawing reads top-down like the Finder coordinates in make-dmg.sh.
     let bitmap = NSGraphicsContext(bitmapImageRep: rep)!.cgContext
     bitmap.translateBy(x: 0, y: height)
     bitmap.scaleBy(x: 1, y: -1)

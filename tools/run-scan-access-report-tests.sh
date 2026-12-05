@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-module_cache="$PWD/build/scan-access-report-module-cache"
+module_cache="$PWD/build/test-module-cache"
 mkdir -p "$module_cache"
 fixture=$(mktemp -d "$PWD/build/.scan-access-report-tests.XXXXXX")
 trap 'find "$fixture" -depth -delete' EXIT

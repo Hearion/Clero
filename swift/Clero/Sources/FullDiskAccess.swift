@@ -5,10 +5,11 @@ import SwiftUI
 /// user turning Clero on in System Settings, so the app detects the missing grant and walks them through it.
 enum FullDiskAccess {
     /// Folders macOS only opens to apps with Full Disk Access. Reading any one of them proves the grant.
+    /// No other app's container is probed: without the grant, macOS 14 and later answer that with a prompt
+    /// about accessing data from other apps.
     private static let probes = [
         "/Library/Application Support/com.apple.TCC",
         "~/Library/Safari",
-        "~/Library/Containers/com.apple.stocks",
         "~/.Trash",
     ].map { ($0 as NSString).expandingTildeInPath }
 
@@ -32,12 +33,35 @@ enum FullDiskAccess {
     }
 
     /// Some grants only reach a process that starts after them, so offer a clean restart.
+    @MainActor
     static func relaunch() {
-        let path = Bundle.main.bundlePath
+        relaunchRequested = true
+        if relaunchObservers.isEmpty {
+            let center = NotificationCenter.default
+            // The script only starts once Clero is really terminating: a quit can still be cancelled, and a
+            // script started now would then reopen Clero after some unrelated quit hours later.
+            relaunchObservers = [
+                center.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
+                    MainActor.assumeIsolated { if relaunchRequested { reopenAfterExit() } }
+                },
+                center.addObserver(forName: .cleroQuitCancelled, object: nil, queue: nil) { _ in
+                    MainActor.assumeIsolated { relaunchRequested = false }
+                },
+            ]
+        }
+        NotificationCenter.default.post(name: .cleroQuitRequested, object: nil)
+    }
+
+    @MainActor private static var relaunchRequested = false
+    @MainActor private static var relaunchObservers: [NSObjectProtocol] = []
+
+    private static func reopenAfterExit() {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/sh")
-        task.arguments = ["-c", "sleep 0.8; /usr/bin/open \"$0\"", path]
+        // Opening the bundle while this process is still alive would only reactivate it, so wait for the pid.
+        let pid = String(ProcessInfo.processInfo.processIdentifier)
+        task.arguments = ["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$0\"",
+                          Bundle.main.bundlePath, pid]
         try? task.run()
-        NotificationCenter.default.post(name: .cleroQuitRequested, object: nil)
     }
 }

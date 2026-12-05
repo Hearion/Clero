@@ -20,16 +20,16 @@ enum WorkspaceIcons {
     }
 }
 
-@MainActor
 /// The app icon tile without the Dock shadow, which turns into a dark rim when drawn small.
-var cleroBrandIcon: NSImage {
+/// Loaded once: menu bar and sidebar views read it on every redraw.
+let cleroBrandIcon: NSImage = {
     if let url = Bundle.main.url(forResource: "BrandIcon", withExtension: "png")
         ?? Bundle.main.url(forResource: "AppIcon", withExtension: "png"),
        let icon = NSImage(contentsOf: url) {
         return icon
     }
     return NSImage(systemSymbolName: "square.stack.3d.up", accessibilityDescription: "Clero") ?? NSImage()
-}
+}()
 
 /// The Clero mark (an app frame opened into a C, its corner lifted away) as a template image,
 /// so it takes the menu bar's and the sidebar's own ink colour. Geometry matches AppIcon.svg.
