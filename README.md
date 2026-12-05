@@ -1,9 +1,61 @@
 # Clero
 
-Clero 是面向 macOS 的原生应用整理工具，使用 SwiftUI 和 AppKit，默认界面为简体中文。
+Clero 是一款原生 macOS 应用整理工具，用 SwiftUI 和 AppKit 编写，默认界面为简体中文，支持浅色和深色外观。
 
-- 扫描已安装应用及关联文件，提供移除预览、废纸篓恢复和移除记录。
-- 查看残留文件、启动项、浏览器扩展和默认应用。
+它会找出应用安装时留下的偏好设置、缓存、容器和启动项等关联文件，删除前先列出所有要移除的项目。移到废纸篓的项目可以在“移除历史”中恢复。
+
+## 功能
+
+### 应用程序
+
+- 扫描已安装应用，显示图标、名称、标识符、占用空间和上次打开时间。
+- 筛选：第三方应用、所有应用、不兼容的应用（如 32 位）、已选应用、长期未使用的应用。
+- 排序：名称、大小、日期、App 验证状态、权限数量。
+- 右侧详情：按类别分组的关联文件，可逐项勾选。
+- **卸载**：删除应用本体及其关联文件。
+- **重置**：保留应用本体，只清除其数据。
+- **专家模式**：可同时勾选多个应用，逐个文件选择后批量移除。
+- 查看并撤销应用的隐私权限（如相机、辅助功能、完全磁盘访问）。
+- 把应用拖进 Clero 窗口，可直接预览它的移除内容。
+- 多个应用共用的偏好文件，只卸载其中一个时会保留。
+
+### 残留文件
+
+列出已删除应用留下、但当前没有任何已安装应用使用的文件，按来源分组，可勾选后移除，或加入排除列表。
+
+### 启动程序
+
+汇总用户登录项、应用程序登录项、启动代理（LaunchAgents）和系统监控程序（LaunchDaemons）。会显示所属应用和启用状态，可在访达中定位，也可移除启动项或跳转到系统设置的“登录项”中管理。
+
+### 扩展
+
+按类别列出安装文件、浏览器扩展（Safari、Chrome、Firefox、Opera）、屏幕保护程序、设置面板、Internet 插件、小组件、快速查看和 Spotlight 插件，以及系统扩展。新增项目会有标记，可移除或加入排除列表。旧版 Safari 扩展会同时移除它的注册信息。
+
+### 打开方式
+
+查看各种文件类型的默认打开应用，可按支持的应用数量、种类、扩展名或默认应用排序，也可修改默认应用。
+
+### 移除历史
+
+按日期记录每次移除的内容。移到废纸篓的项目可以恢复到原位置，跨卷移动的也可以。
+
+### 废纸篓提醒与后台助手
+
+把应用拖进废纸篓时，Clero 会提示检查它的关联文件。打开“废纸篓后台助手”后，Clero 退出了也能继续提醒。后台助手以登录项的形式运行。
+
+### 设置
+
+| 分区 | 内容 |
+| --- | --- |
+| 通用 | 显示系统应用、专家模式 |
+| 扫描位置 | 额外的扫描目录，以及是否扫描系统共用文件夹 |
+| 排除列表 | 不参与扫描和移除的应用、文件 |
+| 移除 | 移除方式（移到废纸篓或永久删除）、未使用应用提醒、移除摘要 |
+| 提醒与助手 | 菜单栏入口（关闭主窗口后仍可用）、废纸篓提醒、后台助手 |
+| 磁盘访问权限 | 检查主应用和后台助手的完全磁盘访问权限，并列出无法读取的位置 |
+| 高级 | 判定“长期未使用”的时长、外观、恢复默认设置 |
+
+没有完全磁盘访问权限时，部分位置无法扫描。Clero 会列出这些位置，授权后可以重新扫描。
 
 ## 本地构建
 
@@ -14,29 +66,43 @@ zsh swift/build.sh
 open "build/Clero.app"
 ```
 
-构建脚本输出包含后台废纸篓助手的 Intel 和 Apple Silicon 通用包，并执行本地签名校验。
+构建脚本会生成包含废纸篓后台助手的通用包（Intel 和 Apple Silicon），并在本地签名后做校验。
+
+## 项目结构
+
+```
+swift/
+  build.sh                    构建脚本
+  Clero/
+    Sources/                  应用源代码（SwiftUI / AppKit）
+    Native/                   启动项相关的 C 互操作代码
+    AppIcon.svg / .png        应用图标
+    Info.plist                主应用配置
+    TrashAssistant-Info.plist 废纸篓后台助手配置
+tools/                        回归测试
+```
 
 ## 回归测试
 
 ```sh
-zsh tools/run-extension-tracking-tests.sh
 zsh tools/run-app-discovery-tests.sh
-zsh tools/run-trash-assistant-recovery-test.sh
-zsh tools/run-startup-source-tests.sh
-zsh tools/run-removal-history-tests.sh
-zsh tools/run-default-application-inventory-tests.sh
 zsh tools/run-leftover-attribution-tests.sh
+zsh tools/run-removal-history-tests.sh
+zsh tools/run-startup-source-tests.sh
+zsh tools/run-extension-tracking-tests.sh
 zsh tools/run-browser-extension-tests.sh
+zsh tools/run-default-application-inventory-tests.sh
 zsh tools/run-scanner-location-tests.sh
 zsh tools/run-scan-access-report-tests.sh
+zsh tools/run-trash-assistant-recovery-test.sh
 ```
 
-后台助手回归需要 macOS 图形登录会话。测试使用专用登录项和临时 HFS+ 测试卷，验证系统启动助手、检测新移入废纸篓的应用、通过 Launch Services 交接检查请求，以及注销登录项后助手退出。恢复回归分别使用临时 APFS 和 HFS+ 测试卷。启动项回归只注册专用夹具。
+- 后台助手回归需要在 macOS 图形登录会话中运行。它会使用专用登录项和临时 HFS+ 测试卷，验证这些流程：系统启动助手、发现新移入废纸篓的应用、通过 Launch Services 交接检查请求、注销登录项后助手退出。恢复回归分别用临时 APFS 和 HFS+ 测试卷。
+- 浏览器扩展回归在临时 HFS+ 测试卷上，验证旧版 Safari 扩展文件和注册信息的移除、重试和恢复。
+- 启动项回归只注册专用的测试夹具。
+- 需要挂载测试卷的回归把夹具放在 `~/Library/Caches/clero-tests/`，结束后自动清理。
 
-浏览器扩展回归在临时 HFS+ 测试卷上验证旧版 Safari 扩展文件和注册条目的移除、重试及恢复。
+## 尚未验证
 
-需要挂载测试卷的三项回归把夹具放在 `~/Library/Caches/clero-tests/`，结束后自动清理。
-
-扫描位置与权限回归使用临时目录验证读取受限的提示，以及恢复访问后重新扫描的流程。
-
-应用源代码位于 `swift/Clero/Sources/`。启动项使用的 macOS 互操作代码位于 `swift/Clero/Native/`。
+- 拒绝完全磁盘访问后的行为：在 Intel 测试机上撤销授权后，测试进程仍能读取受测路径，没能复现“读取被拒绝”的情况。
+- Apple Silicon 实机运行：arm64 签名校验已通过，但还没在实机上启动和运行过。
