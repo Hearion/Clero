@@ -467,6 +467,12 @@ struct DiskAccessSettings: View {
                     }
                 }
             }
+            SettingsGroup {
+                SettingsRow(symbol: "checklist", title: "Clero 需要的权限",
+                            detail: "完全磁盘访问权限和 App 管理，在一页里查看和设置。") {
+                    Button("权限设置…") { store.openPermissionSetup() }.buttonStyle(WorkspaceButtonStyle())
+                }
+            }
             SettingsGroup(title: "需要授权的程序",
                           footnote: "列表里找不到时，点系统设置中的 + 号，或把下面的程序直接拖进列表。") {
                 SettingsRow(symbol: "app.badge.checkmark", title: "Clero",

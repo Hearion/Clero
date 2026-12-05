@@ -72,15 +72,20 @@ cp "$SOURCE_DIR/TrashAssistant-Info.plist" "$TRASH_ASSISTANT/Contents/Info.plist
 cp "$SOURCE_DIR/AppIcon.png" "$STAGED_APP/Contents/Resources/AppIcon.png"
 # The same tile without the Dock shadow, for small sizes inside the app.
 cp "$SOURCE_DIR/BrandIcon.png" "$STAGED_APP/Contents/Resources/BrandIcon.png"
-# Every size macOS asks for, from the 1024-point master.
-ICONSET="$BUILD_DIR/AppIcon.iconset"
-mkdir "$ICONSET"
-for size in 16 32 128 256 512; do
-    sips -z $size $size "$STAGED_APP/Contents/Resources/AppIcon.png" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
-    sips -z $((size * 2)) $((size * 2)) "$STAGED_APP/Contents/Resources/AppIcon.png" \
-        --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$ICONSET" -o "$STAGED_APP/Contents/Resources/AppIcon.icns"
+# Every size macOS asks for, from a 1024-point master.
+make_icns() {
+    local iconset="$BUILD_DIR/$(basename "$2" .icns).iconset"
+    mkdir "$iconset"
+    for size in 16 32 128 256 512; do
+        sips -z $size $size "$1" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+        sips -z $((size * 2)) $((size * 2)) "$1" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$iconset" -o "$2"
+}
+make_icns "$STAGED_APP/Contents/Resources/AppIcon.png" "$STAGED_APP/Contents/Resources/AppIcon.icns"
+# The trash assistant shows up on its own in System Settings, so it gets the tile with a trash badge.
+mkdir -p "$TRASH_ASSISTANT/Contents/Resources"
+make_icns "$SOURCE_DIR/AssistantIcon.png" "$TRASH_ASSISTANT/Contents/Resources/AssistantIcon.icns"
 # Privacy grants such as Full Disk Access are tied to the designated requirement. An ad-hoc signature's
 # default requirement is the build's hash, so every rebuild silently lost the grant. Local builds therefore
 # pin the requirement to the bundle identifier; set CLERO_SIGN_IDENTITY to sign with a real certificate.

@@ -32,10 +32,17 @@ final class TrashAssistantDelegate: NSObject, NSApplicationDelegate {
         defaults = UserDefaults(suiteName: id)
         NSApp.setActivationPolicy(.accessory)
 
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.title = "打开 Clero"
+        // While Clero itself is closed, the assistant keeps the same menu bar mark Clero uses, never a text label.
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let mark = cleroMark.copy() as! NSImage
+        mark.size = NSSize(width: 16, height: 16)
+        item.button?.image = mark
+        item.button?.toolTip = "Clero 后台助手"
+        item.button?.setAccessibilityLabel("Clero 后台助手")
         item.button?.target = self
-        item.button?.action = #selector(openParent)
+        item.button?.action = #selector(statusItemClicked)
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        item.isVisible = false
         statusItem = item
 
         let workspaceNotifications = NSWorkspace.shared.notificationCenter
@@ -56,6 +63,39 @@ final class TrashAssistantDelegate: NSObject, NSApplicationDelegate {
         watcher.stop()
         inspection?.cancel()
         exclusionSnapshot?.cancel()
+    }
+
+    @objc private func statusItemClicked() {
+        guard let event = NSApp.currentEvent,
+              event.type == .rightMouseUp || event.modifierFlags.contains(.control),
+              let button = statusItem?.button else {
+            openParent()
+            return
+        }
+        let menu = NSMenu()
+        menu.addItem(withTitle: "打开 Clero", action: #selector(openParent), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        let status = menu.addItem(withTitle: preferences.watchesTrash ? "正在检查废纸篓中的应用" : "废纸篓提醒已关闭",
+                                  action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        menu.addItem(.separator())
+        let quit = menu.addItem(withTitle: "退出后台助手", action: #selector(quitAssistant), keyEquivalent: "")
+        quit.target = self
+        quit.toolTip = "下次登录时会重新启动。要彻底关闭，请在 Clero 设置的“提醒与助手”中关闭后台助手。"
+        // Attach the menu only for this click so the system places it like any other menu bar menu,
+        // then detach it so a left click goes back to the item's own action.
+        statusItem?.menu = menu
+        button.performClick(nil)
+        statusItem?.menu = nil
+    }
+
+    @objc private func quitAssistant() { NSApp.terminate(nil) }
+
+    /// Any running copy of Clero counts here, wherever it was opened from, so a copy launched from a disk image
+    /// or Downloads does not leave a second Clero item in the menu bar.
+    private func isAnyCleroRunning() -> Bool {
+        guard let parentID else { return false }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: parentID).contains { !$0.isTerminated }
     }
 
     @objc private func openParent() {
@@ -86,7 +126,6 @@ final class TrashAssistantDelegate: NSObject, NSApplicationDelegate {
         let running = isParentRunning()
         let parentClosed = parentRunning && !running
         parentRunning = running
-        statusItem?.isVisible = !running
 
         let data = defaults?.data(forKey: OrganizerPreferences.key)
         let previous = preferences
@@ -95,6 +134,8 @@ final class TrashAssistantDelegate: NSObject, NSApplicationDelegate {
             preferences = data.flatMap { try? JSONDecoder().decode(OrganizerPreferences.self, from: $0) } ?? .init()
             if preferences.appearance != previous.appearance { preferences.appearance.apply() }
         }
+        // Only stand in for Clero's own menu bar item, and only when the user asked for one.
+        statusItem?.isVisible = preferences.showMenuBar && !isAnyCleroRunning()
 
         guard preferences.watchesTrash else {
             if watching {

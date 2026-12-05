@@ -8,6 +8,8 @@
 	<string>Clero 废纸篓助手</string>
 	<key>CFBundleExecutable</key>
 	<string>Clero</string>
+	<key>CFBundleIconFile</key>
+	<string>AssistantIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>local.clero.trashassistant</string>
 	<key>CFBundleLocalizations</key>

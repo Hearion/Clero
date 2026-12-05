@@ -1809,12 +1809,25 @@ final class AppStore: ObservableObject {
     @Published var showDiskAccessPrompt = false
     private var checkedDiskAccessAtLaunch = false
 
-    /// Once per launch, invite the user to grant Full Disk Access when Clero cannot read protected folders.
+    /// Asks for every permission at once, on the first launch only. Afterwards the setup sheet opens from the
+    /// app menu or settings, so Clero never nags on each launch or stops to ask for one permission at a time.
     func promptForDiskAccessIfNeeded() {
         guard !checkedDiskAccessAtLaunch else { return }
         checkedDiskAccessAtLaunch = true
-        guard !FullDiskAccess.isGranted, !showRemove, !showPreferences else { return }
+        let key = "permissions.setupShown"
+        guard !UserDefaults.standard.bool(forKey: key), !showRemove, !showPreferences else { return }
+        UserDefaults.standard.set(true, forKey: key)
         showDiskAccessPrompt = true
+    }
+
+    func openPermissionSetup() {
+        guard showPreferences else {
+            showDiskAccessPrompt = true
+            return
+        }
+        // One sheet has to finish closing before the window can present the next.
+        showPreferences = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in self?.showDiskAccessPrompt = true }
     }
     @Published var preferencesSection: PreferencesSection = .general
     @Published private(set) var scanAccess = ScanAccessReport()
@@ -3578,6 +3591,13 @@ final class AppStore: ObservableObject {
                 target.identity.isSymbolicLink ? RemovalTarget(symbolicLinkAt: $0 as URL) : RemovalTarget($0 as URL)
             })
         } catch {
+            // macOS refuses to touch another developer's app without App Management. Point at the one place to fix it.
+            let code = (error as NSError).code
+            if target.url.pathExtension == "app",
+               code == NSFileWriteNoPermissionError || code == NSFileReadNoPermissionError || code == Int(EPERM) {
+                return .failed("没有“App 管理”权限，macOS 不允许移除此应用。请在“Clero › 权限设置…”中开启后重试。",
+                               retryable: target.isCurrent)
+            }
             return .failed(error.localizedDescription, retryable: target.isCurrent)
         }
     }
@@ -4036,7 +4056,7 @@ struct RootView: View {
             PreferencesView().environmentObject(store).tint(Theme.accent).noFocusRing().buttonStyle(WorkspaceButtonStyle())
         }
         .sheet(isPresented: $store.showDiskAccessPrompt) {
-            DiskAccessPrompt().environmentObject(store).tint(Theme.accent).noFocusRing()
+            PermissionSetupSheet().environmentObject(store).tint(Theme.accent).noFocusRing()
                 .buttonStyle(WorkspaceButtonStyle())
         }
         .task {
@@ -5586,9 +5606,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         appMenu.insertItem(withTitle: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: "", at: 1).target = self
         appMenu.insertItem(.separator(), at: 2)
         appMenu.insertItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",", at: 3).target = self
-        appMenu.insertItem(.separator(), at: 4)
-        appMenu.insertItem(withTitle: "隐藏 Clero", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h", at: 5)
-        appMenu.insertItem(.separator(), at: 6)
+        appMenu.insertItem(withTitle: "权限设置…", action: #selector(openPermissionSetup), keyEquivalent: "", at: 4).target = self
+        appMenu.insertItem(.separator(), at: 5)
+        appMenu.insertItem(withTitle: "隐藏 Clero", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h", at: 6)
+        appMenu.insertItem(.separator(), at: 7)
 
         let fileMenu = NSMenu(title: "文件")
         let fileItem = NSMenuItem()
@@ -5657,6 +5678,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         store.showPreferences = true
     }
 
+    @objc private func openPermissionSetup() {
+        guard canOpenMenuSheet || store.showPreferences else { return }
+        displayWindow()
+        store.openPermissionSetup()
+    }
+
     @objc private func checkForUpdates() {
         guard canOpenMenuSheet else { return }
         displayWindow()
@@ -5704,13 +5731,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(openAbout) || menuItem.action == #selector(openSettings) ||
-            menuItem.action == #selector(checkForUpdates) ||
+            menuItem.action == #selector(checkForUpdates) || menuItem.action == #selector(openPermissionSetup) ||
             menuItem.action == #selector(openDiskAccessSettings) { return canOpenMenuSheet }
         if menuItem.action == #selector(showSelectedPermissions) {
             return canOpenMenuSheet && !store.scanning && store.tab == .applications && store.selectedApp != nil
         }
         if menuItem.action == #selector(chooseAppsToReset) { return store.canStartReset && window.attachedSheet == nil }
         if menuItem.action == #selector(openTrashOffer) { return store.canReviewTrashOffers }
+        if menuItem.action == #selector(releaseMemoryFromStatusMenu) { return !store.maintenance.isRunning }
+        if menuItem.action == #selector(openStatusTab(_:)) { return canOpenMenuSheet }
         if menuItem.action == #selector(selectApplication) { return store.canSelectFocusedApp(includeBundle: true) }
         if menuItem.action == #selector(selectServiceFiles) { return store.canSelectFocusedApp(includeBundle: false) }
         if menuItem.action == #selector(deselectAll) {
@@ -5752,11 +5781,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         item.button?.setAccessibilityLabel("Clero Mac 概览")
         item.button?.target = self
         item.button?.action = #selector(toggleStatusPopover)
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         statusItem = item
     }
 
+    /// Right-click (or Control-click) on the menu bar icon: the usual quick menu instead of the overview.
+    private func showStatusMenu() {
+        guard let statusItem, let button = statusItem.button else { return }
+        statusPopover?.close()
+        let menu = NSMenu()
+        func add(_ title: String, _ action: Selector, _ object: Any? = nil) {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.representedObject = object
+        }
+        add("打开 Clero", #selector(openFromStatusMenu))
+        menu.addItem(.separator())
+        for tab in [Tab.applications, .remains, .startup, .maintenance] {
+            add(tab.rawValue, #selector(openStatusTab(_:)), tab.rawValue)
+        }
+        menu.addItem(.separator())
+        add("释放 RAM", #selector(releaseMemoryFromStatusMenu))
+        add("检查废纸篓中的应用", #selector(openTrashOffer))
+        menu.addItem(.separator())
+        add("检查更新…", #selector(checkForUpdates))
+        add("设置…", #selector(openSettings))
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 Clero", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
+        // Attach the menu only for this click so the system places it like any other menu bar menu,
+        // then detach it so a left click goes back to the item's own action.
+        statusItem.menu = menu
+        button.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    @objc private func openFromStatusMenu() { displayWindow() }
+
+    @objc private func openStatusTab(_ item: NSMenuItem) {
+        guard let name = item.representedObject as? String, let tab = Tab(rawValue: name) else { return }
+        store.tab = tab
+        displayWindow()
+    }
+
+    @objc private func releaseMemoryFromStatusMenu() { store.maintenance.run([.ram]) }
+
     @objc private func toggleStatusPopover() {
         guard let button = statusItem?.button else { return }
+        if let event = NSApp.currentEvent,
+           event.type == .rightMouseUp || (event.type == .leftMouseUp && event.modifierFlags.contains(.control)) {
+            showStatusMenu()
+            return
+        }
         // A transient popover closes on the mouse-down that hits the status item, before this action runs.
         // Without this check, clicking the icon to dismiss the popover would open it again.
         if let statusPopoverClosedAt, Date().timeIntervalSince(statusPopoverClosedAt) < 0.3 { return }

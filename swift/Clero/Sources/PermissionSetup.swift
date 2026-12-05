@@ -1,0 +1,300 @@
+import AppKit
+import ServiceManagement
+import SwiftUI
+
+/// Everything Clero may need from macOS, read in one place so the setup sheet can ask for all of it at once
+/// instead of interrupting the user feature by feature.
+struct PermissionStatus: Equatable {
+    /// Clero can read protected folders.
+    var fullDisk = false
+    /// The trash assistant's own Full Disk Access. Nil when it cannot be read (TCC needs Full Disk Access too).
+    var assistantFullDisk: Bool?
+    /// App Management, which lets Clero move other developers' apps to the Trash. Nil when unreadable.
+    var appManagement: Bool?
+    /// The trash assistant login item. Nil in builds without the assistant.
+    var assistant: SMAppService.Status?
+
+    static func read() -> PermissionStatus {
+        var status = PermissionStatus()
+        status.fullDisk = FullDiskAccess.isGranted
+        if status.fullDisk {
+            status.appManagement = grant("SystemPolicyAppBundles",
+                                         for: Bundle.main.bundleIdentifier ?? "local.clero", at: Bundle.main.bundleURL)
+            if let assistant = BackgroundAssistantService.bundleURL {
+                status.assistantFullDisk = grant("SystemPolicyAllFiles", for: "local.clero.trashassistant", at: assistant)
+            }
+        }
+        status.assistant = BackgroundAssistantService.status
+        return status
+    }
+
+    private static func grant(_ service: String, for bundleID: String, at bundle: URL) -> Bool? {
+        let snapshot = ApplicationPermissions.read(AppPermissionSubject(bundleID: bundleID, bundles: [bundle]))
+        guard snapshot.readStores > 0 else { return nil }
+        return snapshot.rows.contains { $0.category.id == service }
+    }
+
+    /// The items that still need the user. Optional features they have not turned on are not counted.
+    var missingRequired: Int {
+        [!fullDisk, assistantFullDisk == false && assistant == .enabled, appManagement == false].filter { $0 }.count
+    }
+}
+
+/// Shown once on first launch, and from the menu or settings afterwards: every permission on one page.
+struct PermissionSetupSheet: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var status = PermissionStatus()
+    @State private var openedSettings = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            ScrollView {
+                VStack(spacing: 10) {
+                    // Only what Clero cannot work without. The background assistant and the administrator
+                    // password are asked for where they are turned on, so they never add to this list.
+                    fullDiskRow
+                    appManagementRow
+                }
+                .padding(.horizontal, 24).padding(.vertical, 16)
+            }
+            footer
+        }
+        .frame(width: 560, height: 540)
+        .background(Theme.canvas)
+        .foregroundStyle(Theme.inkPrimary)
+        .onAppear(perform: refresh)
+        .onDisappear { PermissionDragPanel.shared.close() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+    }
+
+    // MARK: Header and footer
+
+    private var header: some View {
+        ZStack {
+            LinearGradient(colors: [Theme.detailWash, Theme.canvas], startPoint: .top, endPoint: .bottom)
+            HStack(spacing: 16) {
+                ZStack(alignment: .bottomTrailing) {
+                    Image(nsImage: cleroBrandIcon).resizable().interpolation(.high).frame(width: 60, height: 60)
+                        .shadow(color: Theme.cardShadow, radius: 6, y: 2)
+                    Image(systemName: status.missingRequired == 0 ? "checkmark.circle.fill" : "lock.circle.fill")
+                        .font(.system(size: 22))
+                        .foregroundStyle(.white, status.missingRequired == 0 ? Theme.success : Theme.accent)
+                        .background(Circle().fill(Theme.canvas).padding(2))
+                        .offset(x: 6, y: 5)
+                }
+                .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(status.missingRequired == 0 ? "权限都已设置好" : "Clero 需要两项权限")
+                        .font(.system(size: 20, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                    Text("两个开关都在“系统设置 › 隐私与安全性”里。打开后回到 Clero，状态会自动更新。")
+                        .font(.system(size: 12.5)).foregroundStyle(Theme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 26)
+        }
+        .frame(height: 128)
+    }
+
+    private var footer: some View {
+        VStack(spacing: 0) {
+            WorkspaceRule()
+            HStack(spacing: 10) {
+                Text(status.missingRequired == 0 ? "全部就绪" : "还有 \(status.missingRequired) 项需要在系统设置中打开")
+                    .font(.system(size: 12)).foregroundStyle(Theme.inkSecondary)
+                Spacer()
+                if openedSettings && !status.fullDisk {
+                    Button("重新打开 Clero") { FullDiskAccess.relaunch() }
+                        .buttonStyle(WorkspaceButtonStyle(large: true))
+                        .help("有些授权要在 Clero 重新启动后才生效。")
+                }
+                Button(status.missingRequired == 0 ? "完成" : "稍后") { close() }
+                    .buttonStyle(WorkspaceButtonStyle(prominent: status.missingRequired == 0, large: true))
+                    .keyboardShortcut(status.missingRequired == 0 ? .defaultAction : .cancelAction)
+            }
+            .padding(.horizontal, 24).padding(.vertical, 14)
+        }
+    }
+
+    // MARK: Rows
+
+    private var fullDiskRow: some View {
+        PermissionRow(symbol: "externaldrive.fill.badge.checkmark", tint: Color(red: 0.16, green: 0.55, blue: 0.93),
+                      title: "完全磁盘访问权限", tag: "必需",
+                      detail: "读取缓存、偏好设置和废纸篓等受保护的位置，才能找全应用留下的文件。",
+                      state: status.fullDisk && (status.assistant != .enabled || status.assistantFullDisk != false) ? .granted : .missing) {
+            VStack(alignment: .leading, spacing: 6) {
+                check("Clero", status.fullDisk)
+                if status.assistant == .enabled {
+                    check("CleroTrashAssistant（后台助手）", status.assistantFullDisk,
+                          unknown: status.fullDisk ? "无法读取" : "Clero 获得授权后可检测")
+                }
+                if !fullDiskTargets.isEmpty {
+                    addHint
+                }
+            }
+        } actions: {
+            Button("打开系统设置") {
+                openedSettings = true
+                FullDiskAccess.openSettings()
+                PermissionDragPanel.shared.show(pane: "AllFiles", title: "完全磁盘访问权限", targets: fullDiskTargets)
+            }
+            .buttonStyle(ChipButtonStyle())
+        }
+    }
+
+    /// The programs still missing Full Disk Access, offered in the drag window.
+    private var fullDiskTargets: [PermissionDragTarget] {
+        var targets: [PermissionDragTarget] = []
+        if !status.fullDisk { targets.append(.init(url: Bundle.main.bundleURL, name: "Clero")) }
+        if status.assistant == .enabled, status.assistantFullDisk != true,
+           let assistant = BackgroundAssistantService.bundleURL {
+            targets.append(.init(url: assistant, name: "Clero 后台助手"))
+        }
+        return targets
+    }
+
+    private var appManagementTargets: [PermissionDragTarget] {
+        status.appManagement == true ? [] : [.init(url: Bundle.main.bundleURL, name: "Clero")]
+    }
+
+    /// macOS lists a program here only after it has been added once, and the assistant lives inside Clero,
+    /// so say plainly how to add it.
+    private var addHint: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Image(systemName: "info.circle").font(.system(size: 11))
+            Text("列表里没有 Clero 时，按系统设置里出现的指引，把图标拖进列表。")
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 11)).foregroundStyle(Theme.inkSecondary)
+        .padding(.top, 2)
+    }
+
+    private var appManagementRow: some View {
+        PermissionRow(symbol: "app.badge.checkmark", tint: Color(red: 0.36, green: 0.42, blue: 0.95),
+                      title: "App 管理", tag: "必需",
+                      detail: "macOS 只允许获得此权限的应用删除或修改其他开发者的应用。",
+                      state: state(status.appManagement)) {
+            if status.appManagement == nil {
+                Text("Clero 获得完全磁盘访问权限后可检测此项。").font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
+            }
+            if status.appManagement != true {
+                addHint
+            }
+        } actions: {
+            Button("打开系统设置") {
+                openedSettings = true
+                open("AppBundles")
+                PermissionDragPanel.shared.show(pane: "AppBundles", title: "App 管理", targets: appManagementTargets)
+            }
+            .buttonStyle(ChipButtonStyle())
+        }
+    }
+
+    private func check(_ title: String, _ granted: Bool?, unknown: String = "") -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: granted == true ? "checkmark.circle.fill" : granted == false ? "circle" : "questionmark.circle")
+                .font(.system(size: 12))
+                .foregroundStyle(granted == true ? Theme.success : Theme.inkTertiary)
+            Text(title).font(.system(size: 11.5, weight: .medium))
+            if granted == nil, !unknown.isEmpty {
+                Text(unknown).font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: Actions
+
+    private func state(_ granted: Bool?) -> PermissionState {
+        switch granted {
+        case true?: return .granted
+        case false?: return .missing
+        case nil: return .unknown
+        }
+    }
+
+    private func refresh() {
+        Task.detached(priority: .userInitiated) {
+            let latest = PermissionStatus.read()
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.2)) { status = latest }
+                PermissionDragPanel.shared.update(pane: "AllFiles", title: "完全磁盘访问权限", targets: fullDiskTargets)
+                PermissionDragPanel.shared.update(pane: "AppBundles", title: "App 管理", targets: appManagementTargets)
+            }
+        }
+    }
+
+    /// `pane` is the anchor without its prefix, e.g. "AppBundles".
+    private func open(_ pane: String) {
+        if let url = URL(string: AppPermissionCategory.settingsPrefix + pane) { NSWorkspace.shared.open(url) }
+    }
+
+    private func close() {
+        PermissionDragPanel.shared.close()
+        store.showDiskAccessPrompt = false
+        // Folders that were locked during the last scan become readable once access is granted.
+        if status.fullDisk, !store.scanAccess.blockedFolders.isEmpty { store.scan() }
+    }
+}
+
+/// One permission: tile, name, why Clero needs it, its state and the button that goes to the right place.
+enum PermissionState { case granted, missing, optional, unknown }
+
+struct PermissionRow<Detail: View, Actions: View>: View {
+    typealias State = PermissionState
+
+    let symbol: String
+    let tint: Color
+    let title: String
+    let tag: String
+    let detail: String
+    let state: State
+    @ViewBuilder var extra: Detail
+    @ViewBuilder var actions: Actions
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 13) {
+            TintTile(symbol: symbol, tint: tint, size: 32)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 7) {
+                    Text(title).font(.system(size: 13.5, weight: .semibold))
+                    Text(tag).font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.inkTertiary)
+                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                        .background(Theme.inset, in: Capsule())
+                    Spacer(minLength: 6)
+                    badge
+                }
+                Text(detail).font(.system(size: 11.5)).foregroundStyle(Theme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                extra
+                if state != .granted {
+                    HStack(spacing: 8) { actions }.padding(.top, 2)
+                }
+            }
+        }
+        .padding(14)
+        .background(state == .granted ? Theme.surface : Theme.canvas,
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(state == .missing ? Theme.accent.opacity(0.35) : Theme.hairline))
+        .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder private var badge: some View {
+        switch state {
+        case .granted:
+            Label("已开启", systemImage: "checkmark.circle.fill").font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.success)
+        case .missing:
+            Text("未开启").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accentText)
+        case .optional:
+            Text("未开启").font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
+        case .unknown:
+            Text("待检测").font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
+        }
+    }
+}
