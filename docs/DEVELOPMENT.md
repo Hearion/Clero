@@ -33,6 +33,9 @@ zsh tools/run-default-application-inventory-tests.sh
 zsh tools/run-scanner-location-tests.sh
 zsh tools/run-scan-access-report-tests.sh
 zsh tools/run-ai-space-tests.sh
+zsh tools/run-ai-space-growth-tests.sh
+zsh tools/run-agent-leftovers-tests.sh
+zsh tools/run-disk-space-tests.sh
 zsh tools/run-trash-assistant-recovery-test.sh
 ```
 
@@ -42,6 +45,9 @@ zsh tools/run-trash-assistant-recovery-test.sh
 - 需要挂载测试卷的回归把夹具放在 `~/Library/Caches/clero-tests/`，结束后自动清理。
 
 ## 尚未验证
+
+- Cursor、Windsurf、TRAE、OrbStack、Colima、llama.cpp、Whisper 等来源的路径按公开资料写成，没在装有它们的机器上核对过；TRAE 的目录名把握最低。
+- 结束遗留开发服务器的流程只有解析和判定有测试，实际发信号的路径没在真机上跑过。
 
 - 拒绝完全磁盘访问后的行为：在 Intel 测试机上撤销授权后，测试进程仍能读取受测路径，没能复现“读取被拒绝”的情况。
 - Apple Silicon 实机运行：arm64 签名校验已通过，但还没在实机上启动和运行过。
