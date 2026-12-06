@@ -239,6 +239,8 @@ private struct RemovalPreviewItem {
     var reviewHeading: RemovalReviewGroup.Heading? = nil
     var reviewKind: String? = nil
     var reviewName: String? = nil
+    /// Session history and model weights go to the Trash even when the removal setting deletes permanently.
+    var forcesTrash = false
 
     var applicationBundle: AppInstallation? {
         guard let scannedTarget else { return nil }
@@ -405,6 +407,7 @@ struct ExtensionRecord: Identifiable, Hashable {
 enum Tab: String, CaseIterable, Identifiable {
     case applications = "应用程序"
     case remains = "残留文件"
+    case aiSpace = "AI 与开发"
     case startup = "启动程序"
     case extensions = "扩展"
     case openWith = "打开方式"
@@ -412,7 +415,7 @@ enum Tab: String, CaseIterable, Identifiable {
     case history = "移除历史"
     var id: String { rawValue }
     static let groups: [(title: String, tabs: [Tab])] = [
-        ("清理", [.applications, .remains]),
+        ("清理", [.applications, .remains, .aiSpace]),
         ("系统管理", [.startup, .extensions, .openWith, .maintenance]),
         ("记录", [.history]),
     ]
@@ -420,6 +423,7 @@ enum Tab: String, CaseIterable, Identifiable {
         switch self {
         case .applications: return "square.grid.2x2"
         case .remains: return "tray.full"
+        case .aiSpace: return "cpu"
         case .startup: return "power"
         case .extensions: return "puzzlepiece.extension"
         case .openWith: return "doc.badge.gearshape"
@@ -432,6 +436,7 @@ enum Tab: String, CaseIterable, Identifiable {
         switch self {
         case .applications: return Color(red: 0.20, green: 0.47, blue: 0.98)
         case .remains: return Color(red: 0.98, green: 0.56, blue: 0.16)
+        case .aiSpace: return Color(red: 0.85, green: 0.36, blue: 0.62)
         case .startup: return Color(red: 0.19, green: 0.73, blue: 0.42)
         case .extensions: return Color(red: 0.58, green: 0.36, blue: 0.95)
         case .openWith: return Color(red: 0.07, green: 0.68, blue: 0.78)
@@ -443,6 +448,7 @@ enum Tab: String, CaseIterable, Identifiable {
         switch self {
         case .applications: return "应用与关联文件"
         case .remains: return "卸载后遗留的文件"
+        case .aiSpace: return "AI 工具、模型与开发缓存"
         case .startup: return "管理登录与启动项目"
         case .extensions: return "系统与浏览器扩展"
         case .openWith: return "选择默认打开方式"
@@ -1718,6 +1724,8 @@ private let relativeDateFormatter: RelativeDateTimeFormatter = {
 final class AppStore: ObservableObject {
     let navigation = WorkspaceNavigation()
     let maintenance = MaintenanceSession()
+    let aiSpace = AISpaceStore()
+    private var aiSpaceSummary: AnyCancellable?
     var tab: Tab {
         get { navigation.tab }
         set { if navigation.tab != newValue { navigation.tab = newValue } }
@@ -1926,6 +1934,10 @@ final class AppStore: ObservableObject {
         do { removals = try history.load() }
         catch { historyError = error.localizedDescription }
         syncTrashWatcher()
+        // The page title's summary line reads the AI & development scan.
+        aiSpace.openReview = { [weak self] removals, note in self?.openAISpaceReview(removals, note: note) }
+        aiSpaceSummary = aiSpace.$entries.map { _ in () }.merge(with: aiSpace.$scanning.map { _ in () })
+            .sink { [weak self] in self?.objectWillChange.send() }
     }
 
     var selectedRestorable: [RemovalEntry] {
@@ -2141,6 +2153,16 @@ final class AppStore: ObservableObject {
             if scanning && remains.isEmpty { return "正在查找残留文件…" }
             if visibleRemains.isEmpty { return "没有发现残留文件，磁盘很干净" }
             return "发现 \(visibleRemains.count) 个残留文件，可释放 \(bytes(visibleRemains.reduce(0) { $0 + $1.size }))"
+        case .aiSpace:
+            guard aiSpace.hasDiscovered else { return "正在查找 AI 工具、本地模型和开发缓存…" }
+            let report = aiSpace.report
+            if report.entries.isEmpty {
+                return aiSpace.scanning ? "正在查找…" : "没有发现 AI 工具、本地模型或开发缓存"
+            }
+            let total = report.entries.count
+            let pending = aiSpace.pendingCount
+            if pending > 0 { return "正在统计占用，已完成 \(total - pending)/\(total) 个来源" }
+            return "共占用 \(bytes(report.totalSize))，可清理 \(bytes(report.removableSize))"
         case .startup:
             if startup.isEmpty { return startupWorking ? "正在读取启动项目…" : "登录时自动运行的程序" }
             let enabled = startup.filter { $0.enabled == true }.count
@@ -2791,13 +2813,15 @@ final class AppStore: ObservableObject {
             selectedAppBundles.removeAll()
             selectedAssociated.removeAll()
         case .remains: selectedDeps.removeAll()
+        case .aiSpace: aiSpace.clearSelection()
         case .extensions: selectedExtensionIDs.removeAll()
         default: break
         }
     }
 
     func removeSelected() {
-        guard canOpenAppReview && !scanning else { return }
+        // The AI & development page has its own scan; the application scan does not hold it up.
+        guard canOpenAppReview && (tab == .aiSpace || !scanning) else { return }
         switch tab {
         case .applications:
             let selected = applicationRows.filter { appHasRemovalSelection($0) && canRemove($0) }
@@ -2818,11 +2842,44 @@ final class AppStore: ObservableObject {
                                    },
                                    reviewKind: $0.kind)
             })
+        case .aiSpace:
+            previewAISpaceRemoval()
         case .extensions:
             previewExtensions(visibleExtensions.filter { selectedExtensionIDs.contains($0.id) })
         default:
             return
         }
+    }
+
+    /// Checks the AI & development selection again (running tools, sessions written since the scan) off the main
+    /// thread, then opens the usual removal review.
+    private func previewAISpaceRemoval() {
+        openingReview = true
+        reviewMessage = nil
+        Task {
+            await aiSpace.requestRemoval()
+            openingReview = false
+        }
+    }
+
+    private func openAISpaceReview(_ removals: [AISpaceRemoval], note: String?) {
+        openingReview = false
+        guard canOpenAppReview, tab == .aiSpace, !removals.isEmpty else {
+            aiSpace.reopenQuitApps()
+            return
+        }
+        let items = removals.compactMap { removal -> RemovalPreviewItem? in
+            guard let target = RemovalTarget(removal.unit.url) else { return nil }
+            return RemovalPreviewItem(path: removal.unit.url, size: removal.unit.size, itemCount: removal.unit.itemCount,
+                                      scannedTarget: target,
+                                      reviewHeading: .init(id: "ai:" + removal.entryID, title: removal.entryName,
+                                                           symbol: "cpu"),
+                                      reviewKind: removal.leafTitle, forcesTrash: removal.forcesTrash)
+        }
+        previewRemoval(items)
+        // Nothing left to review (every path was excluded or changed): the quit apps come back right away.
+        guard showRemove else { return aiSpace.reopenQuitApps() }
+        if let note { reviewMessage = note }
     }
 
     func previewAppRemoval(_ app: AppRecord) {
@@ -3176,6 +3233,7 @@ final class AppStore: ObservableObject {
         appRemovalReview = nil
         reviewSelection.removeAll()
         resetReviewError = nil
+        aiSpace.reopenQuitApps()
         scanAfterSettings()
     }
 
@@ -3250,7 +3308,10 @@ final class AppStore: ObservableObject {
         removalPreview = files.map(\.path)
         guard !removalPreview.isEmpty || !dockPreview.isEmpty else { return }
         restoring = false
-        previewRemovalMethod = preferences.removal
+        previewRemovalMethod = files.contains(where: \.forcesTrash) ? .trash : preferences.removal
+        if previewRemovalMethod != preferences.removal {
+            reviewMessage = "所选项目包含会话记录或模型，这次会移到废纸篓，方便找回。"
+        }
         removalTargets = [:]
         previewItems = Dictionary(uniqueKeysWithValues: files.map { ($0.path, $0) })
         for item in files { removalTargets[item.path] = item.scannedTarget }
@@ -3794,6 +3855,8 @@ final class AppStore: ObservableObject {
         applications.removeAll { removed.contains($0.id) }
         remains.removeAll { removed.contains($0.id) }
         extensions.removeAll { removed.contains($0.id) }
+        aiSpace.didRemove(removed)
+        aiSpace.reopenQuitApps()
         selectedAppBundles.subtract(removed)
         selectedDeps.subtract(removed)
         selectedAssociated.subtract(removed)
@@ -4094,7 +4157,7 @@ struct RootView: View {
             .padding(.bottom, 10)
         }
         .background {
-            LinearGradient(colors: [Theme.navigation, Theme.chrome, Theme.inset],
+            LinearGradient(colors: [Theme.navigation, Theme.chrome, Theme.windowFloor],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
                 .ignoresSafeArea()
         }
@@ -4199,6 +4262,7 @@ struct WorkspacePages: View {
         switch tab {
         case .applications: AppsPane()
         case .remains: RemainsPane()
+        case .aiSpace: AISpacePane(space: store.aiSpace)
         case .startup: StartupPane()
         case .extensions: ExtensionsPane()
         case .openWith: OpenWithPane()
@@ -4283,6 +4347,7 @@ struct WorkspaceHeader: View {
                 WorkspaceIconButton(title: "重新扫描", symbol: "arrow.clockwise") {
                     switch navigation.tab {
                     case .startup: store.refreshStartup()
+                    case .aiSpace: store.aiSpace.scan()
                     default: store.scan(resetApplicationFocus: true)
                     }
                 }

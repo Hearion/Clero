@@ -3,37 +3,50 @@ import SwiftUI
 
 /// Shared surfaces, spacing and small building blocks, so every pane reads as one window.
 enum Theme {
-    static let chrome = Color(nsColor: dynamic(light: 0xF0F4FB, dark: 0x151D30))
-    static let navigation = Color(nsColor: dynamic(light: 0xE7EEFC, dark: 0x192643))
-    static let canvas = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x202B41))
-    static let surface = Color(nsColor: dynamic(light: 0xF7F9FE, dark: 0x192337))
+    static let chrome = Color(nsColor: dynamic(light: 0xF0F4FB, dark: 0x15181E))
+    static let navigation = Color(nsColor: dynamic(light: 0xE7EEFC, dark: 0x191D25))
+    static let canvas = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x1F242C))
+    static let surface = Color(nsColor: dynamic(light: 0xF7F9FE, dark: 0x1B1F26))
     static let card = canvas
     static let toolbar = canvas
-    static let detailWash = Color(nsColor: dynamic(light: 0xEBF2FF, dark: 0x2C3D60))
-    static let inset = Color(nsColor: dynamic(light: 0xEAF0FB, dark: 0x2B3852))
+    static let detailWash = Color(nsColor: dynamic(light: 0xEBF2FF, dark: 0x242C3A))
+    /// Where the window's background gradient ends. Dark mode keeps it the darkest layer so cards stay lifted.
+    static let windowFloor = Color(nsColor: dynamic(light: 0xEAF0FB, dark: 0x121419))
+    static let inset = Color(nsColor: dynamic(light: 0xEAF0FB, dark: 0x282E38))
     static let cardShadow = Color(nsColor: dynamic(light: 0x1B3266, dark: 0x000000, alpha: 0.08))
-    static let cardEdge = Color(nsColor: dynamic(light: 0xDCE4F4, dark: 0x33425F))
-    static let hairline = Color(nsColor: dynamic(light: 0xDBE3F2, dark: 0x384866))
-    static let controlBorder = Color(nsColor: dynamic(light: 0x7283A5, dark: 0x8299C3))
+    static let cardEdge = Color(nsColor: dynamic(light: 0xDCE4F4, dark: 0x2D343F))
+    static let hairline = Color(nsColor: dynamic(light: 0xDBE3F2, dark: 0x313843))
+    static let controlBorder = Color(nsColor: dynamic(light: 0x7283A5, dark: 0x768194))
 
-    static let inkPrimary = Color(nsColor: dynamic(light: 0x182749, dark: 0xEFF4FF))
-    static let inkSecondary = Color(nsColor: dynamic(light: 0x41557C, dark: 0xBDCCEB))
-    static let inkTertiary = Color(nsColor: dynamic(light: 0x526589, dark: 0xA4B6DB))
-    static let accent = Color(nsColor: dynamic(light: 0x335ACE, dark: 0xA9C0FF))
-    static let accentText = Color(nsColor: dynamic(light: 0x254BAC, dark: 0xBED1FF))
-    static let accentSoft = Color(nsColor: dynamic(light: 0xE6EDFF, dark: 0x2C416B))
-    static let accentSoftText = Color(nsColor: dynamic(light: 0x234698, dark: 0xD8E4FF))
-    static let onAccent = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x162B59))
+    static let inkPrimary = Color(nsColor: dynamic(light: 0x182749, dark: 0xECEFF4))
+    static let inkSecondary = Color(nsColor: dynamic(light: 0x41557C, dark: 0xB7BFCB))
+    static let inkTertiary = Color(nsColor: dynamic(light: 0x526589, dark: 0x8E98A8))
+    static let accent = Color(nsColor: dynamic(light: 0x335ACE, dark: 0x3F74E8))
+    static let accentText = Color(nsColor: dynamic(light: 0x254BAC, dark: 0x9DBBFF))
+    static let accentSoft = Color(nsColor: dynamic(light: 0xE6EDFF, dark: 0x25304A))
+    static let accentSoftText = Color(nsColor: dynamic(light: 0x234698, dark: 0xC9D8FF))
+    static let onAccent = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0xFFFFFF))
     static let navigationMotion = Animation.timingCurve(0.22, 0.76, 0.26, 1, duration: 0.24)
 
-    static let destructive = Color(nsColor: dynamic(light: 0xA53637, dark: 0xAB3D3E))
-    static let destructiveText = Color(nsColor: dynamic(light: 0x9E2F31, dark: 0xF4A5A4))
-    static let destructiveSoft = Color(nsColor: dynamic(light: 0xFAEAE9, dark: 0x412827))
-    static let caution = Color(nsColor: dynamic(light: 0x835515, dark: 0xEBC079))
-    static let cautionText = Color(nsColor: dynamic(light: 0x765013, dark: 0xF1CA8B))
-    static let cautionSoft = Color(nsColor: dynamic(light: 0xFBF1DF, dark: 0x382D21))
-    static let success = Color(nsColor: dynamic(light: 0x27604B, dark: 0x9AD7BB))
-    static let successSoft = Color(nsColor: dynamic(light: 0xE4F3EB, dark: 0x1F3B31))
+    static let destructive = Color(nsColor: dynamic(light: 0xA53637, dark: 0xC5484B))
+    static let destructiveText = Color(nsColor: dynamic(light: 0x9E2F31, dark: 0xF2A9A7))
+    static let destructiveSoft = Color(nsColor: dynamic(light: 0xFAEAE9, dark: 0x3A2427))
+    static let caution = Color(nsColor: dynamic(light: 0x835515, dark: 0xE2B66B))
+    static let cautionText = Color(nsColor: dynamic(light: 0x765013, dark: 0xEBC787))
+    static let cautionSoft = Color(nsColor: dynamic(light: 0xFBF1DF, dark: 0x332B20))
+    static let success = Color(nsColor: dynamic(light: 0x27604B, dark: 0x8FD3B3))
+    static let successSoft = Color(nsColor: dynamic(light: 0xE4F3EB, dark: 0x1C3129))
+
+    /// Softer chart fills for space meters: what can be cleaned, what needs a look, sessions, what stays.
+    static let meterReclaim = Color(nsColor: dynamic(light: 0x46A47E, dark: 0x6CC49C))
+    static let meterOptional = Color(nsColor: dynamic(light: 0xE0A24A, dark: 0xD9A95E))
+    static let meterSessions = Color(nsColor: dynamic(light: 0x6B8FEA, dark: 0x7C9EF2))
+    static let meterUnknown = Color(nsColor: dynamic(light: 0xA9B4C7, dark: 0x5E6878))
+    static let meterKept = Color(nsColor: dynamic(light: 0xCDD5E3, dark: 0x3B434F))
+    static let meterTrack = Color(nsColor: dynamic(light: 0xEEF2F8, dark: 0x262B34))
+
+    /// Glyph tints for tools that have no app icon, one per kind of tool.
+    static func glyphTint(_ pair: (light: Int, dark: Int)) -> Color { Color(nsColor: dynamic(light: pair.light, dark: pair.dark)) }
 
     /// What an app's space is made of, in the order the bar draws it.
     enum Storage: CaseIterable {

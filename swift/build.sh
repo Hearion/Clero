@@ -31,14 +31,27 @@ trap cleanup EXIT
 
 mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources" \
     "$STAGED_APP/Contents/Library/LaunchServices" "$TRASH_ASSISTANT/Contents/MacOS"
+# Both architectures build at the same time, each as one whole module with its back end on several threads:
+# the release build of the app took over four minutes when the slices compiled one after the other per file.
+SWIFT_THREADS=$(( $(sysctl -n hw.ncpu) > 8 ? 8 : $(sysctl -n hw.ncpu) ))
+wait_all() {
+    local failed=0 pid
+    for pid in "$@"; do wait "$pid" || failed=1; done
+    return $failed
+}
 agent_slices=()
+pids=()
 for architecture in x86_64 arm64; do
     executable="$BUILD_DIR/CleroMaintenanceAgent-$architecture"
     xcrun --sdk macosx swiftc -target "${architecture}-apple-macosx${DEPLOYMENT_TARGET}" -sdk "$SDK" -O \
+        -wmo -num-threads "$SWIFT_THREADS" \
         "$SOURCE_DIR/MaintenanceAgent/main.swift" "$SOURCE_DIR/Sources/MaintenanceAgentProtocol.swift" \
-        "$SOURCE_DIR/Sources/ProcessCommand.swift" -o "$executable"
+        "$SOURCE_DIR/Sources/ProcessCommand.swift" \
+        -o "$executable" &
+    pids+=($!)
     agent_slices+=("$executable")
 done
+wait_all "${pids[@]}"
 xcrun lipo -create "${agent_slices[@]}" -output "$AGENT_EXECUTABLE"
 # The helper needs its own Full Disk Access grant to work on other developers' apps. As with the bundles
 # below, an ad-hoc signature would lose that grant on every rebuild unless the requirement is pinned; the
@@ -61,18 +74,24 @@ enum MaintenanceAgentBuildSeal {
 }
 EOF
 
-slices=()
-for architecture in x86_64 arm64; do
-    target="${architecture}-apple-macosx${DEPLOYMENT_TARGET}"
-    bridge="$BUILD_DIR/StartupLoginBridge-$architecture.o"
-    executable="$BUILD_DIR/Clero-$architecture"
+build_slice() {
+    local architecture=$1
+    local target="${architecture}-apple-macosx${DEPLOYMENT_TARGET}"
+    local bridge="$BUILD_DIR/StartupLoginBridge-$architecture.o"
     xcrun --sdk macosx clang -target "$target" -isysroot "$SDK" \
         -Wno-deprecated-declarations -c "$NATIVE_DIR/StartupLoginBridge.c" -o "$bridge"
-    xcrun --sdk macosx swiftc -target "$target" -sdk "$SDK" -parse-as-library -O -D CLERO_PACKAGED_AGENT \
-        -framework CoreServices -I "$NATIVE_DIR" "$SOURCE_DIR"/Sources/*.swift "$bridge" "$AGENT_SEAL" \
-        -o "$executable"
-    slices+=("$executable")
+    xcrun --sdk macosx swiftc -target "$target" -sdk "$SDK" -parse-as-library -O -wmo -num-threads "$SWIFT_THREADS" \
+        -D CLERO_PACKAGED_AGENT -framework CoreServices -I "$NATIVE_DIR" "$SOURCE_DIR"/Sources/*.swift "$bridge" \
+        "$AGENT_SEAL" -o "$BUILD_DIR/Clero-$architecture"
+}
+slices=()
+pids=()
+for architecture in x86_64 arm64; do
+    build_slice "$architecture" &
+    pids+=($!)
+    slices+=("$BUILD_DIR/Clero-$architecture")
 done
+wait_all "${pids[@]}"
 xcrun lipo -create "${slices[@]}" -output "$STAGED_APP/Contents/MacOS/Clero"
 cp "$SOURCE_DIR/Info.plist" "$STAGED_APP/Contents/"
 cp "$STAGED_APP/Contents/MacOS/Clero" "$TRASH_ASSISTANT/Contents/MacOS/"
