@@ -31,6 +31,11 @@ final class AISpaceStore: ObservableObject {
     @Published private(set) var selection = Set<String>()
     @Published var quitRequest: AISpaceQuitRequest?
     @Published private(set) var quittingNames: [String] = []
+    /// What each source took after its last clean-up, so the page can say how much has grown back.
+    /// Maintained in AISpaceGrowthDisplay.swift.
+    @Published var growth = AISpaceGrowth(storageURL: AISpaceGrowth.standardURL)
+    /// Development servers agents left running; filled and ended by the extension in AISpaceLeftoversView.
+    @Published var leftovers = AgentLeftoverState()
     /// Opens the removal review with the checked units and an optional note; set by the app store.
     var openReview: (([AISpaceRemoval], String?) -> Void)?
     private var scanTask: Task<Void, Never>?
@@ -42,7 +47,7 @@ final class AISpaceStore: ObservableObject {
 
     var report: AISpaceReport {
         AISpaceReport(tools: entries.filter { $0.kind == .tool }, models: entries.filter { $0.kind == .models },
-                      caches: entries.filter { $0.kind == .cache })
+                      caches: entries.filter { $0.kind == .cache }, leftovers: entries.filter { $0.kind == .worktrees })
     }
 
     var pendingCount: Int { entries.filter { !$0.isMeasured }.count }
@@ -64,6 +69,7 @@ final class AISpaceStore: ObservableObject {
     func scan() {
         scanTask?.cancel()
         scanning = true
+        refreshLeftovers()
         let previous = Dictionary(entries.filter(\.isMeasured).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         scanTask = Task { [weak self] in
             let home = FileManager.default.homeDirectoryForCurrentUser
@@ -74,10 +80,16 @@ final class AISpaceStore: ObservableObject {
 
             // List everything at once. A source the last scan measured keeps its numbers (marked as updating)
             // and its place, so a rescan does not make rows jump; a new one starts at the end of its section.
-            let listed = sources.map { source -> AISpaceEntry in
+            var listed = sources.map { source -> AISpaceEntry in
                 guard var known = previous[source.id] else { return source.placeholder }
                 known.isMeasured = false
                 return known
+            }
+            // Agent worktrees are found by asking git, so their source has no placeholder: it joins the list
+            // when it is measured, and a rescan keeps the last one meanwhile.
+            if var known = previous[AgentWorktreeScanner.entryID] {
+                known.isMeasured = false
+                listed.append(known)
             }
             self.entries = previous.isEmpty ? listed : Self.sortedBySize(listed)
             self.hasDiscovered = true
@@ -89,6 +101,9 @@ final class AISpaceStore: ObservableObject {
                     let source = sources[next]
                     next += 1
                     group.addTask(priority: .userInitiated) { (source.id, scanner.measure(source)) }
+                }
+                group.addTask(priority: .userInitiated) {
+                    (AgentWorktreeScanner.entryID, await AgentWorktreeScanner.entry(home: home, now: scanner.now))
                 }
                 for _ in 0..<Self.parallelMeasurements { startNext() }
                 for await (id, entry) in group {
@@ -108,14 +123,18 @@ final class AISpaceStore: ObservableObject {
     }
 
     private func apply(_ entry: AISpaceEntry?, for id: String) {
-        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        noteMeasurement(of: id, size: entry?.size ?? 0)
+        guard let index = entries.firstIndex(where: { $0.id == id }) else {
+            if let entry, entry.kind == .worktrees, entry.size > 0 { entries.append(entry) }
+            return
+        }
         if let entry, entry.size > 0 { entries[index] = entry }
         else { entries.remove(at: index) }
     }
 
     /// Largest first within each section; sections keep their order.
     private static func sortedBySize(_ entries: [AISpaceEntry]) -> [AISpaceEntry] {
-        let kinds: [AISpaceEntry.Kind] = [.tool, .models, .cache]
+        let kinds: [AISpaceEntry.Kind] = [.tool, .models, .cache, .worktrees]
         return kinds.flatMap { kind in
             entries.enumerated().filter { $0.element.kind == kind }
                 .sorted { $0.element.size != $1.element.size ? $0.element.size > $1.element.size : $0.offset < $1.offset }
@@ -227,10 +246,13 @@ final class AISpaceStore: ObservableObject {
     /// Called after a removal batch with the paths it removed; scans again when any of them was on this page.
     func didRemove(_ paths: Set<String>) {
         guard !paths.isEmpty else { return }
+        AgentWorktreeScanner.didRemove(paths)
         let listed = entries.contains { entry in
             entry.selectableLeaves.contains { leaf in leaf.units.contains { paths.contains($0.url.path) } }
         }
-        if listed { scan() }
+        guard listed else { return }
+        noteCleanUp(paths)
+        scan()
     }
 
     /// Ids of the tools and caches whose processes run. When `ps` fails every one counts as running.

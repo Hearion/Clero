@@ -21,6 +21,9 @@ struct AISpaceTests {
             try testDiscovery(in: root, now: now)
             try testAntigravity(in: root, now: now)
             try testPrograms()
+            try testEditors(in: root, now: now)
+            try testFlatModels(in: root, now: now)
+            try testDisplayOnly(in: root, now: now)
             print("ai-space tests passed")
         } catch {
             FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8))
@@ -76,6 +79,30 @@ struct AISpaceTests {
         try write(home, "Library/Caches/pip/http/one", bytes: 8192, date: old)
         try write(home, "Library/Caches/pip/http/two", bytes: 8192, date: old)
         try write(home, "Library/Caches/pip/selfcheck.json", bytes: 100, date: old)
+        try write(home, "Library/Caches/deno/npm/registry.npmjs.org/pkg.tgz", bytes: 8192, date: old)
+        // Android's settings folder: only its caches are a cache.
+        try write(home, ".android/cache/sdkbin-1.xml", bytes: 4096, date: old)
+        try write(home, ".android/adbkey", bytes: 100, date: old)
+        try write(home, ".android/avd/Pixel.avd/userdata.img", bytes: 8192, date: old)
+        try write(home, ".android/avd/Pixel.ini", bytes: 100, date: old)
+        // Cursor: a VS Code fork with chats in User/.
+        let cursor = "Library/Application Support/Cursor"
+        try write(home, "\(cursor)/Cache/Cache_Data/data_0", bytes: 8192, date: old)
+        try write(home, "\(cursor)/CachedData/abc/chrome/x.code", bytes: 4096, date: old)
+        try write(home, "\(cursor)/logs/20261201T000000/main.log", bytes: 4096, date: old)
+        try write(home, "\(cursor)/User/globalStorage/state.vscdb", bytes: 8192, date: old)
+        try write(home, "\(cursor)/Cookies", bytes: 4096, date: old)
+        try write(home, "\(cursor)/Cookies-journal", bytes: 4096, date: old)
+        try write(home, "\(cursor)/Crashpad/settings.dat", bytes: 4096, date: old)
+        // Flat model folders: Whisper's weights, llama.cpp's weights with their metadata.
+        try write(home, ".cache/whisper/large-v3.pt", bytes: 16384, date: old)
+        try write(home, ".cache/whisper/tiny.pt", bytes: 4096, date: old)
+        try write(home, "Library/Caches/llama.cpp/org_repo_model.gguf", bytes: 16384, date: old)
+        try write(home, "Library/Caches/llama.cpp/org_repo_model.gguf.json", bytes: 100, date: old)
+        try write(home, "Library/Caches/llama.cpp/org_repo_model.gguf.etag", bytes: 100, date: old)
+        try write(home, "Library/Caches/llama.cpp/org_repo_other.gguf", bytes: 8192, date: old)
+        // Docker Desktop's virtual disk.
+        try write(home, "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw", bytes: 32768, date: old)
     }
 
     private static func manifest(config: String, layers: [String]) -> String {
@@ -198,6 +225,65 @@ struct AISpaceTests {
         try expect(leaves["antigravity.cache"]?.isSelectable == true, "the cache is offered")
     }
 
+    private static func testEditors(in home: URL, now: Date) throws {
+        let scan = AISpaceScanner(home: home, now: now, running: ["cursor"]).scan()
+        let cursor = try require(scan.tools.first { $0.id == "cursor" }, "Cursor is found")
+        let leaves = Dictionary(uniqueKeysWithValues: cursor.leaves.map { ($0.id, $0) })
+        for id in ["cursor.webCache", "cursor.cachedData", "cursor.logs"] {
+            let leaf = try require(leaves[id], "\(id) is listed")
+            try expect(leaf.safety == .safe && leaf.isSelectable, "\(id) is a cache")
+            try expect(leaf.quitsProgram == "Cursor", "\(id) is cleaned after Cursor quits")
+        }
+        try expect(leaves["cursor.user"]?.safety == .protected && leaves["cursor.user"]?.isSelectable == false,
+                   "settings and chats in User are protected")
+        let cookies = try require(leaves["cursor.cookies"], "the sign-in is listed")
+        try expect(cookies.safety == .protected && cookies.units.isEmpty && cookies.size == 8192,
+                   "the sign-in and its journal are protected (got \(cookies.size))")
+        try expect(leaves["unknown:cursor:Crashpad"]?.isSelectable == false, "what the table does not name is unknown")
+        try expect(scan.tools.allSatisfy { !["windsurf", "trae", "traeCN"].contains($0.id) }, "an editor that is not installed is not listed")
+        let running = AIProcessMatcher.running(AIProcessMatcher.allOwners, in: "/Applications/Trae CN.app/Contents/MacOS/Electron\n")
+        try expect(running == ["traeCN"], "TRAE's two builds are told apart (got \(running))")
+    }
+
+    private static func testFlatModels(in home: URL, now: Date) throws {
+        let models = AISpaceScanner(home: home, now: now).scan().models
+        let whisper = try require(models.first { $0.id == "whisper" }, "Whisper's models are found")
+        try expect(whisper.leaves.map(\.title) == ["large-v3.pt", "tiny.pt"], "every file is a model, largest first (got \(whisper.leaves.map(\.title)))")
+        try expect(whisper.leaves.allSatisfy { $0.safety == .optional && $0.isSelectable && $0.units.count == 1 }, "a model is removed as one file")
+        try expect(whisper.size == 16384 + 4096, "the models add up to the folder (got \(whisper.size))")
+
+        let llama = try require(models.first { $0.id == "llamacpp" }, "llama.cpp's models are found")
+        try expect(llama.leaves.map(\.title) == ["org_repo_model.gguf", "org_repo_other.gguf"], "metadata files have no row (got \(llama.leaves.map(\.title)))")
+        let names = Set(llama.leaves[0].units.map(\.url.lastPathComponent))
+        try expect(names == ["org_repo_model.gguf", "org_repo_model.gguf.json", "org_repo_model.gguf.etag"],
+                   "a model goes with its metadata (got \(names))")
+        try expect(llama.leaves[1].units.count == 1, "another model's metadata is not taken along")
+    }
+
+    private static func testDisplayOnly(in home: URL, now: Date) throws {
+        let report = AISpaceScanner(home: home, now: now).scan()
+        let docker = try require(report.caches.first { $0.id == "dev.docker" }, "Docker Desktop's disk is found")
+        let leaf = try require(docker.leaves.first, "the disk is listed")
+        try expect(docker.size == 32768 && leaf.size == 32768, "the disk is measured (got \(docker.size))")
+        try expect(leaf.safety == .protected && leaf.units.isEmpty && !leaf.isSelectable, "the disk is never offered")
+        try expect(docker.selectableLeaves.isEmpty && docker.removableSize == 0, "nothing of it counts as removable")
+        try expect(report.leaf(withID: leaf.id) == nil, "it cannot be selected by id")
+        try expect(leaf.note.contains("docker system prune"), "the note names the tool's own way to free space")
+        try expect(AISpaceCatalog.devCaches.filter { !$0.safety.isRemovable }.allSatisfy { $0.processes.isEmpty },
+                   "a source that is never cleaned never asks a program to quit")
+
+        let deno = try require(report.caches.first { $0.id == "dev.deno" }, "Deno's cache is found")
+        try expect(deno.leaves.first?.safety == .safe && deno.leaves.first?.units.map(\.url.lastPathComponent) == ["npm"],
+                   "a new cache offers its folder's entries")
+        let android = try require(report.caches.first { $0.id == "dev.androidCache" }, "Android's cache is found")
+        try expect(android.leaves.map(\.title) == ["~/.android/cache"], "only the cache folders of ~/.android are listed")
+        let avd = try require(report.caches.first { $0.id == "dev.androidAVD" }, "Android's virtual devices are found")
+        try expect(avd.leaves.first?.safety == .optional && avd.leaves.first?.safety.forcesTrash == true,
+                   "virtual devices are optional and go to the Trash")
+        try expect(Set(avd.leaves.first?.units.map(\.url.lastPathComponent) ?? []) == ["Pixel.avd", "Pixel.ini"],
+                   "a virtual device goes with its ini file")
+    }
+
     private static func testPrograms() throws {
         let output = """
           101 /Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex app-server --x
@@ -220,7 +306,8 @@ struct AISpaceTests {
         let scanner = AISpaceScanner(home: home, now: now)
         let sources = scanner.discover()
         let ids = sources.map(\.id)
-        try expect(ids == ["claude", "codex", "antigravity", "ollama", "dev.pip"],
+        try expect(ids == ["claude", "codex", "antigravity", "cursor", "ollama", "llamacpp", "whisper", "dev.pip", "dev.deno",
+                           "dev.androidCache", "dev.androidAVD", "dev.docker"],
                    "discovery lists what exists in catalog order, and no Gemini CLI for Antigravity's folder (got \(ids))")
         try expect(sources.allSatisfy { !$0.placeholder.isMeasured && $0.placeholder.size == 0 }, "placeholders carry no sizes")
         let measured = sources.compactMap(scanner.measure).map(\.id)

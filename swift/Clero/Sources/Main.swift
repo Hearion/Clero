@@ -408,6 +408,7 @@ enum Tab: String, CaseIterable, Identifiable {
     case applications = "应用程序"
     case remains = "残留文件"
     case aiSpace = "AI 与开发"
+    case diskSpace = "磁盘空间"
     case startup = "启动程序"
     case extensions = "扩展"
     case openWith = "打开方式"
@@ -415,7 +416,7 @@ enum Tab: String, CaseIterable, Identifiable {
     case history = "移除历史"
     var id: String { rawValue }
     static let groups: [(title: String, tabs: [Tab])] = [
-        ("清理", [.applications, .remains, .aiSpace]),
+        ("清理", [.applications, .remains, .aiSpace, .diskSpace]),
         ("系统管理", [.startup, .extensions, .openWith, .maintenance]),
         ("记录", [.history]),
     ]
@@ -424,19 +425,21 @@ enum Tab: String, CaseIterable, Identifiable {
         case .applications: return "square.grid.2x2"
         case .remains: return "tray.full"
         case .aiSpace: return "cpu"
-        case .startup: return "power"
+        case .diskSpace: return "internaldrive"
+        case .startup: return "power.circle"
         case .extensions: return "puzzlepiece.extension"
         case .openWith: return "doc.badge.gearshape"
         case .maintenance: return "wrench.and.screwdriver"
-        case .history: return "clock.arrow.circlepath"
+        case .history: return "clock"
         }
     }
-    /// Each destination has its own colour so the sidebar reads at a glance.
+    /// Each destination's colour where it appears as a tile (menu bar overview); the sidebar stays monochrome.
     var tint: Color {
         switch self {
         case .applications: return Color(red: 0.20, green: 0.47, blue: 0.98)
         case .remains: return Color(red: 0.98, green: 0.56, blue: 0.16)
         case .aiSpace: return Color(red: 0.85, green: 0.36, blue: 0.62)
+        case .diskSpace: return Color(red: 0.55, green: 0.56, blue: 0.62)
         case .startup: return Color(red: 0.19, green: 0.73, blue: 0.42)
         case .extensions: return Color(red: 0.58, green: 0.36, blue: 0.95)
         case .openWith: return Color(red: 0.07, green: 0.68, blue: 0.78)
@@ -449,6 +452,7 @@ enum Tab: String, CaseIterable, Identifiable {
         case .applications: return "应用与关联文件"
         case .remains: return "卸载后遗留的文件"
         case .aiSpace: return "AI 工具、模型与开发缓存"
+        case .diskSpace: return "磁盘占用与大文件"
         case .startup: return "管理登录与启动项目"
         case .extensions: return "系统与浏览器扩展"
         case .openWith: return "选择默认打开方式"
@@ -1726,6 +1730,8 @@ final class AppStore: ObservableObject {
     let maintenance = MaintenanceSession()
     let aiSpace = AISpaceStore()
     private var aiSpaceSummary: AnyCancellable?
+    let diskSpace = DiskSpaceStore()
+    private var diskSpaceSummary: AnyCancellable?
     var tab: Tab {
         get { navigation.tab }
         set { if navigation.tab != newValue { navigation.tab = newValue } }
@@ -1938,6 +1944,9 @@ final class AppStore: ObservableObject {
         aiSpace.openReview = { [weak self] removals, note in self?.openAISpaceReview(removals, note: note) }
         aiSpaceSummary = aiSpace.$entries.map { _ in () }.merge(with: aiSpace.$scanning.map { _ in () })
             .sink { [weak self] in self?.objectWillChange.send() }
+        // The disk space page's summary line and selection footer read its store as well.
+        diskSpace.openReview = { [weak self] files in self?.openDiskSpaceReview(files) }
+        diskSpaceSummary = diskSpace.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
     }
 
     var selectedRestorable: [RemovalEntry] {
@@ -2163,6 +2172,8 @@ final class AppStore: ObservableObject {
             let pending = aiSpace.pendingCount
             if pending > 0 { return "正在统计占用，已完成 \(total - pending)/\(total) 个来源" }
             return "共占用 \(bytes(report.totalSize))，可清理 \(bytes(report.removableSize))"
+        case .diskSpace:
+            return diskSpace.headerSummary
         case .startup:
             if startup.isEmpty { return startupWorking ? "正在读取启动项目…" : "登录时自动运行的程序" }
             let enabled = startup.filter { $0.enabled == true }.count
@@ -2549,7 +2560,9 @@ final class AppStore: ObservableObject {
                     self.associatedPending = true
                 }
             })
+            DispatchQueue.main.async { if self.scanning { self.scanText = "正在查找残留文件…" } }
             let remains = Scanner.shared.orphanedFiles(apps: apps) { access.record($1, at: $0, for: .remains) } + brokenAliases
+            DispatchQueue.main.async { if self.scanning { self.scanText = "正在整理启动项和扩展…" } }
             let startup = StartupInventory.read(apps: apps)
             let extensions = Scanner.shared.extensions(apps: apps, extraLocations: locations,
                                                        searchSystemFolders: searchSystemFolders) {
@@ -2814,14 +2827,15 @@ final class AppStore: ObservableObject {
             selectedAssociated.removeAll()
         case .remains: selectedDeps.removeAll()
         case .aiSpace: aiSpace.clearSelection()
+        case .diskSpace: diskSpace.clearSelection()
         case .extensions: selectedExtensionIDs.removeAll()
         default: break
         }
     }
 
     func removeSelected() {
-        // The AI & development page has its own scan; the application scan does not hold it up.
-        guard canOpenAppReview && (tab == .aiSpace || !scanning) else { return }
+        // The AI & development and disk space pages have their own scans; the application scan does not hold them up.
+        guard canOpenAppReview && (tab == .aiSpace || tab == .diskSpace || !scanning) else { return }
         switch tab {
         case .applications:
             let selected = applicationRows.filter { appHasRemovalSelection($0) && canRemove($0) }
@@ -2844,6 +2858,8 @@ final class AppStore: ObservableObject {
             })
         case .aiSpace:
             previewAISpaceRemoval()
+        case .diskSpace:
+            diskSpace.requestRemoval()
         case .extensions:
             previewExtensions(visibleExtensions.filter { selectedExtensionIDs.contains($0.id) })
         default:
@@ -2880,6 +2896,29 @@ final class AppStore: ObservableObject {
         // Nothing left to review (every path was excluded or changed): the quit apps come back right away.
         guard showRemove else { return aiSpace.reopenQuitApps() }
         if let note { reviewMessage = note }
+    }
+
+    /// The checked large files go through the usual removal review, always to the Trash: they are the user's own
+    /// documents, so a mistaken pick must stay easy to put back.
+    private func openDiskSpaceReview(_ files: [DiskLargeFile]) {
+        guard canOpenAppReview, tab == .diskSpace, !files.isEmpty else { return }
+        let items = files.compactMap { file -> RemovalPreviewItem? in
+            guard let target = RemovalTarget(file.url) else { return nil }
+            let folder = file.url.deletingLastPathComponent()
+            return RemovalPreviewItem(path: file.url, size: file.size, itemCount: file.items, scannedTarget: target,
+                                      reviewHeading: .init(id: "disk:" + folder.path,
+                                                           title: (folder.path as NSString).abbreviatingWithTildeInPath,
+                                                           symbol: "folder"),
+                                      reviewKind: file.kind.title, forcesTrash: true)
+        }
+        if items.count != files.count { reviewMessage = "部分文件已移动或删除，请重新扫描后选择。" }
+        previewRemoval(items)
+        guard showRemove else { return }
+        if files.contains(where: \.inCloud) {
+            reviewMessage = "所选文件中有云盘里的文件，移到废纸篓后云端和其他设备上也会删除。"
+        } else if previewRemovalMethod != preferences.removal {
+            reviewMessage = "大文件会移到废纸篓，需要时可以放回原处。"
+        }
     }
 
     func previewAppRemoval(_ app: AppRecord) {
@@ -3857,6 +3896,7 @@ final class AppStore: ObservableObject {
         extensions.removeAll { removed.contains($0.id) }
         aiSpace.didRemove(removed)
         aiSpace.reopenQuitApps()
+        diskSpace.didRemove(removed)
         selectedAppBundles.subtract(removed)
         selectedDeps.subtract(removed)
         selectedAssociated.subtract(removed)
@@ -4263,6 +4303,7 @@ struct WorkspacePages: View {
         case .applications: AppsPane()
         case .remains: RemainsPane()
         case .aiSpace: AISpacePane(space: store.aiSpace)
+        case .diskSpace: DiskSpacePane(space: store.diskSpace)
         case .startup: StartupPane()
         case .extensions: ExtensionsPane()
         case .openWith: OpenWithPane()
@@ -4294,7 +4335,7 @@ struct Sidebar: View {
                     ForEach(group.tabs) { tab in
                         SidebarItem(title: tab.rawValue, symbol: tab.symbol, selected: navigation.tab == tab,
                                     badge: tab == .remains ? store.visibleRemains.count : 0,
-                                    drawsSelection: false, tint: tab.tint) {
+                                    drawsSelection: false) {
                             store.tab = tab
                         }
                         .help(tab.subtitle)
@@ -4348,6 +4389,7 @@ struct WorkspaceHeader: View {
                     switch navigation.tab {
                     case .startup: store.refreshStartup()
                     case .aiSpace: store.aiSpace.scan()
+                    case .diskSpace: store.diskSpace.scan()
                     default: store.scan(resetApplicationFocus: true)
                     }
                 }
@@ -4358,7 +4400,11 @@ struct WorkspaceHeader: View {
     }
 
     private var searchPrompt: String {
-        navigation.tab == .openWith ? "搜索文件类型或应用" : "搜索\(navigation.tab.rawValue)"
+        switch navigation.tab {
+        case .openWith: return "搜索文件类型或应用"
+        case .diskSpace: return "搜索大文件"
+        default: return "搜索\(navigation.tab.rawValue)"
+        }
     }
 }
 
@@ -5920,6 +5966,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if store.tab == .applications { return store.queuedAppCount > 0 }
             if store.tab == .remains { return !store.selectedDeps.isEmpty }
             if store.tab == .extensions { return !store.selectedExtensionIDs.isEmpty }
+            if store.tab == .diskSpace { return !store.diskSpace.selection.isEmpty }
             return false
         }
         return true

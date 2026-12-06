@@ -85,6 +85,8 @@ struct AIModelRuntime: Sendable {
         case huggingFace
         /// `<publisher>/<model>` folders.
         case publisherModel
+        /// Every file or folder in the root is a model (`~/.cache/whisper/large-v3.pt`).
+        case flat
     }
 
     let id: String
@@ -100,12 +102,41 @@ struct DevCacheRule: Sendable {
     let symbol: String
     /// Folders relative to the home folder whose contents are removed; the folders themselves stay.
     let folders: [String]
+    /// `.protected` lists the folders with their size and offers nothing: a virtual machine's disk is not a
+    /// cache, and only the tool that owns it can give space back without losing what is in it.
     let safety: AISafety
     let note: String
     var processes: [String] = []
 }
 
 enum AISpaceCatalog {
+    /// An editor built on VS Code keeps the same folders under `Library/Application Support/<folder>`: Chromium's
+    /// caches, which it rebuilds, next to the settings, chats and sign-in in `User/` and the web storage.
+    private static func editor(id: String, name: String, folder: String, processes: [String]) -> AIToolRule {
+        let home = "Library/Application Support/\(folder)"
+        func part(_ key: String, _ title: String, _ path: String, _ safety: AISafety, _ note: String = "") -> AIPartRule {
+            AIPartRule(id: "\(id).\(key)", title: title, path: "\(home)/\(path)", safety: safety, note: note)
+        }
+        return AIToolRule(id: id, name: name, symbol: "sparkles", home: home, processes: processes, parts: [
+            part("webCache", "网页缓存", "Cache/", .safe, "界面的网页缓存，会重新生成。"),
+            part("codeCache", "脚本缓存", "Code Cache/", .safe, "编译过的脚本，会重新生成。"),
+            part("cachedData", "代码缓存", "CachedData/", .safe, "编辑器自身代码的编译缓存，下次启动会慢一次。"),
+            part("gpuCache", "GPU 缓存", "GPUCache/", .safe, "图形缓存，会重新生成。"),
+            part("graphiteCache", "Graphite 缓存", "GraphiteDawnCache/", .safe, "图形缓存，会重新生成。"),
+            part("dawnCache", "Dawn 缓存", "DawnGraphiteCache/", .safe, "图形缓存，会重新生成。"),
+            part("webGPUCache", "WebGPU 缓存", "DawnWebGPUCache/", .safe, "图形缓存，会重新生成。"),
+            part("logs", "日志", "logs/", .safe, "日志，会重新生成。"),
+            part("user", "设置、会话与扩展数据", "User/", .protected),
+            part("backups", "未保存的文件", "Backups/", .protected),
+            part("cookies", "登录状态", "Cookies*", .protected),
+            part("localStorage", "本地存储", "Local Storage/", .protected),
+            part("sessionStorage", "会话存储", "Session Storage/", .protected),
+            part("preferences", "偏好设置", "Preferences", .protected),
+            part("localState", "应用状态", "Local State", .protected),
+            part("machineID", "设备标识", "machineid", .protected),
+        ])
+    }
+
     static let tools: [AIToolRule] = [
         AIToolRule(
             id: "claude", name: "Claude Code", symbol: "sparkle", home: ".claude",
@@ -240,6 +271,10 @@ enum AISpaceCatalog {
                 .init(id: "opencode.project", title: "项目", path: ".local/share/opencode/project/", safety: .protected),
                 .init(id: "opencode.repos", title: "仓库", path: ".local/share/opencode/repos/", safety: .protected),
             ]),
+        editor(id: "cursor", name: "Cursor", folder: "Cursor", processes: ["Cursor.app/"]),
+        editor(id: "windsurf", name: "Windsurf", folder: "Windsurf", processes: ["Windsurf.app/"]),
+        editor(id: "trae", name: "TRAE", folder: "Trae", processes: ["Trae.app/"]),
+        editor(id: "traeCN", name: "TRAE CN", folder: "Trae CN", processes: ["Trae CN.app/"]),
     ]
 
     static let modelRuntimes: [AIModelRuntime] = [
@@ -247,6 +282,10 @@ enum AISpaceCatalog {
         .init(id: "huggingface", name: "Hugging Face", roots: [".cache/huggingface/hub"], layout: .huggingFace),
         .init(id: "lmstudio", name: "LM Studio", roots: [".lmstudio/models", ".cache/lm-studio/models"],
               layout: .publisherModel),
+        .init(id: "llamacpp", name: "llama.cpp", roots: ["Library/Caches/llama.cpp"], layout: .flat),
+        .init(id: "whisper", name: "Whisper", roots: [".cache/whisper"], layout: .flat),
+        // Only the downloaded weights: the repositories next to `checkpoints` are code, not models.
+        .init(id: "torchhub", name: "PyTorch Hub", roots: [".cache/torch/hub/checkpoints"], layout: .flat),
     ]
 
     static let devCaches: [DevCacheRule] = [
@@ -285,6 +324,69 @@ enum AISpaceCatalog {
               safety: .optional, note: "依赖和构建缓存，重新下载可能很慢。", processes: ["GradleDaemon", "gradle-launcher"]),
         .init(id: "dev.playwright", name: "Playwright 浏览器", symbol: "globe", folders: ["Library/Caches/ms-playwright"],
               safety: .optional, note: "下载的测试浏览器，删除后需要重新运行 playwright install。"),
+        .init(id: "dev.puppeteer", name: "Puppeteer 浏览器", symbol: "globe", folders: [".cache/puppeteer"],
+              safety: .optional, note: "下载的测试浏览器，删除后需要重新安装 puppeteer 或运行 npx puppeteer browsers install。"),
+        .init(id: "dev.cypress", name: "Cypress", symbol: "globe", folders: ["Library/Caches/Cypress"],
+              safety: .optional, note: "下载的 Cypress 程序，删除后需要重新运行 cypress install。"),
+        .init(id: "dev.deno", name: "Deno", symbol: "shippingbox", folders: ["Library/Caches/deno"],
+              safety: .safe, note: "下载过的模块和编译结果，需要时重新下载。", processes: ["/deno ", "/deno\n"]),
+        .init(id: "dev.nodeGyp", name: "node-gyp", symbol: "hammer", folders: ["Library/Caches/node-gyp"],
+              safety: .safe, note: "编译原生模块用的 Node 头文件，需要时重新下载。"),
+        .init(id: "dev.composer", name: "Composer", symbol: "shippingbox", folders: ["Library/Caches/composer"],
+              safety: .safe, note: "下载过的包，需要时重新下载。"),
+        .init(id: "dev.preCommit", name: "pre-commit", symbol: "shippingbox", folders: [".cache/pre-commit"],
+              safety: .safe, note: "钩子的运行环境，下次提交时重新安装。"),
+        .init(id: "dev.carthage", name: "Carthage", symbol: "shippingbox", folders: ["Library/Caches/org.carthage.CarthageKit"],
+              safety: .safe, note: "下载并构建过的依赖，需要时重新下载。"),
+        .init(id: "dev.maven", name: "Maven", symbol: "shippingbox", folders: [".m2/repository"],
+              safety: .optional, note: "下载过的依赖，重新下载可能很慢；用 mvn install 装进本地仓库的构件也会删除。"),
+        // Only what pub downloaded: `bin` and `global_packages` next to them are the tools the user activated.
+        .init(id: "dev.pub", name: "Dart / Flutter pub", symbol: "shippingbox", folders: [".pub-cache/hosted", ".pub-cache/git"],
+              safety: .optional, note: "下载过的包，删除后各项目需要重新运行 pub get。"),
+        .init(id: "dev.jetbrains", name: "JetBrains IDE 缓存", symbol: "hammer", folders: ["Library/Caches/JetBrains"],
+              safety: .safe, note: "索引和缓存，下次打开项目会重新建立索引。",
+              processes: ["IntelliJ IDEA.app/", "IntelliJ IDEA CE.app/", "PyCharm.app/", "PyCharm CE.app/", "WebStorm.app/", "PhpStorm.app/", "GoLand.app/",
+                          "CLion.app/", "RubyMine.app/", "Rider.app/", "DataGrip.app/", "RustRover.app/"]),
+        .init(id: "dev.vscode", name: "VS Code 缓存", symbol: "chevron.left.forwardslash.chevron.right",
+              folders: ["Library/Application Support/Code/Cache", "Library/Application Support/Code/CachedData",
+                        "Library/Application Support/Code/Code Cache", "Library/Application Support/Code/GPUCache",
+                        "Library/Application Support/Code/logs"],
+              safety: .safe, note: "界面缓存和日志，会重新生成。设置、扩展和工作区状态不在其中。",
+              processes: ["Visual Studio Code.app/"]),
+        .init(id: "dev.hfXet", name: "Hugging Face Xet 缓存", symbol: "shippingbox", folders: [".cache/huggingface/xet"],
+              safety: .safe, note: "下载时的分块缓存，已下载的模型不受影响，需要时重新下载。"),
+        .init(id: "dev.xcodePreviews", name: "Xcode 预览", symbol: "hammer",
+              folders: ["Library/Developer/Xcode/UserData/Previews"],
+              safety: .safe, note: "SwiftUI 预览用的模拟器，下次预览时重新创建。",
+              processes: ["Xcode.app/Contents/MacOS/Xcode"]),
+        .init(id: "dev.xcodeDeviceSupport", name: "Xcode 设备支持", symbol: "iphone",
+              folders: ["Library/Developer/Xcode/iOS DeviceSupport", "Library/Developer/Xcode/watchOS DeviceSupport",
+                        "Library/Developer/Xcode/tvOS DeviceSupport", "Library/Developer/Xcode/visionOS DeviceSupport",
+                        "Library/Developer/Xcode/xrOS DeviceSupport"],
+              safety: .optional, note: "连接过的设备的系统符号。再次连接设备时重新生成；没有对应系统版本的设备时，无法再符号化那个版本的崩溃日志。",
+              processes: ["Xcode.app/Contents/MacOS/Xcode"]),
+        .init(id: "dev.xcodeArchives", name: "Xcode 归档", symbol: "archivebox", folders: ["Library/Developer/Xcode/Archives"],
+              safety: .optional, note: "打包发布时留下的归档，删除后无法再导出或符号化这些旧版本。",
+              processes: ["Xcode.app/Contents/MacOS/Xcode"]),
+        .init(id: "dev.simulatorDevices", name: "模拟器设备", symbol: "iphone", folders: ["Library/Developer/CoreSimulator/Devices"],
+              safety: .protected, note: "模拟器里安装的 App 和数据。用 xcrun simctl delete unavailable 删除已不可用的设备，或在 Xcode 的设备窗口里删除。"),
+        .init(id: "dev.androidCache", name: "Android 缓存", symbol: "shippingbox", folders: [".android/cache", ".android/build-cache"],
+              safety: .safe, note: "SDK 管理器和构建的缓存，会重新生成。"),
+        .init(id: "dev.androidSystemImages", name: "Android 系统镜像", symbol: "iphone", folders: ["Library/Android/sdk/system-images"],
+              safety: .optional, note: "模拟器的系统镜像，删除后用到它的虚拟设备无法启动，需要在 SDK Manager 里重新下载。",
+              processes: ["emulator/qemu/"]),
+        .init(id: "dev.androidAVD", name: "Android 虚拟设备", symbol: "iphone", folders: [".android/avd"],
+              safety: .optional, note: "虚拟设备和里面安装的 App、数据，删除后需要重新创建。",
+              processes: ["emulator/qemu/"]),
+        // Whole virtual disks: removing one loses every image, container and volume in it.
+        .init(id: "dev.docker", name: "Docker Desktop 磁盘", symbol: "externaldrive",
+              folders: ["Library/Containers/com.docker.docker/Data/vms"],
+              safety: .protected, note: "所有镜像、容器和卷都在这块虚拟磁盘里。用 docker system prune 回收空间，或在 Docker Desktop 的设置里调整磁盘大小。"),
+        .init(id: "dev.orbstack", name: "OrbStack 磁盘", symbol: "externaldrive",
+              folders: ["Library/Group Containers/HUAQ24HBR6.dev.orbstack/data", ".orbstack/data"],
+              safety: .protected, note: "所有镜像、容器、卷和 Linux 虚拟机都在这块虚拟磁盘里。用 docker system prune 回收空间。"),
+        .init(id: "dev.colima", name: "Colima 磁盘", symbol: "externaldrive", folders: [".colima/_lima"],
+              safety: .protected, note: "所有镜像、容器和卷都在这块虚拟磁盘里。用 docker system prune 回收空间，或用 colima delete 删除整个虚拟机。"),
     ]
 }
 

@@ -230,51 +230,39 @@ struct SearchField: View {
     }
 }
 
-/// One destination in a sidebar.
+/// One destination in a sidebar. Every glyph is the same monochrome line symbol in the same box, so the
+/// list reads as one column of words; the chosen row alone switches to the filled symbol in the accent.
 struct SidebarItem: View {
     let title: String
     let symbol: String
     let selected: Bool
     var badge: Int = 0
     var drawsSelection = true
-    var tint: Color? = nil
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 10) {
-                if let tint {
-                    Image(systemName: symbol).font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 24, height: 24)
-                        .background {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(LinearGradient(colors: [tint.opacity(0.82), tint],
-                                                     startPoint: .top, endPoint: .bottom))
-                                .shadow(color: tint.opacity(selected ? 0.35 : 0), radius: 4, y: 2)
-                        }
-                        .accessibilityHidden(true)
-                } else {
-                    Image(systemName: symbol).font(.system(size: 14, weight: .medium)).frame(width: 19)
-                        .foregroundStyle(selected ? Theme.accentText : Theme.inkSecondary)
-                        .accessibilityHidden(true)
-                }
-                Text(title).font(.system(size: 13, weight: selected ? .semibold : .medium))
+            HStack(spacing: 9) {
+                Image(systemName: symbol)
+                    .symbolVariant(selected ? .fill : .none)
+                    .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? Theme.accent : Theme.inkSecondary)
+                    .frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
+                Text(title).font(.system(size: 13, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(Theme.inkPrimary)
                 Spacer(minLength: 4)
                 if badge > 0 {
-                    Text(badge.formatted()).font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(selected ? .white : Theme.inkSecondary)
-                        .padding(.horizontal, 7).padding(.vertical, 2)
-                        .background(selected ? (tint ?? Theme.accent) : Theme.inset, in: Capsule())
+                    Text(badge.formatted()).font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .foregroundStyle(selected ? Theme.accentText : Theme.inkTertiary)
                 }
             }
-            .foregroundStyle(tint != nil ? Theme.inkPrimary : (selected ? Theme.accentSoftText : Theme.inkPrimary))
-            .padding(.horizontal, tint != nil ? 7 : 10).frame(height: tint != nil ? 38 : 34)
+            .padding(.horizontal, 10).frame(height: 32)
             .background {
                 RoundedRectangle(cornerRadius: Theme.radius)
                     .fill(selected && drawsSelection ? Theme.accentSoft
-                          : Theme.inkPrimary.opacity(hovering && !selected ? 0.055 : 0))
+                          : Theme.inkPrimary.opacity(hovering && !selected ? 0.05 : 0))
             }
             .contentShape(Rectangle())
         }
@@ -329,7 +317,7 @@ struct SidebarGroupLabel: View {
 
     var body: some View {
         Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.inkTertiary)
-            .padding(.horizontal, 10).padding(.top, 15).padding(.bottom, 3)
+            .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 2)
             .accessibilityAddTraits(.isHeader)
     }
 }

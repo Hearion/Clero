@@ -19,7 +19,7 @@ extension AISafety {
         case .optional: return "删掉会失去一些便利，比如回退记录、输入历史，或需要重新下载。"
         case .sensitive: return "删除后无法在工具里继续这些会话。最近 24 小时内的会话不会列入。"
         case .unknown: return "Clero 还不认识这些内容，只显示占用，不提供清理。"
-        case .protected: return "设置、登录凭证、技能和插件，Clero 不会清理。"
+        case .protected: return "设置、登录凭证、技能和插件，以及虚拟机磁盘这类整块数据，Clero 不会清理。"
         }
     }
 }
@@ -52,6 +52,8 @@ struct AISpacePane: View {
             Section(id: "tools", title: "AI 工具", entries: matching(report.tools)),
             Section(id: "models", title: "本地模型", entries: matching(report.models)),
             Section(id: "caches", title: "开发缓存", entries: matching(report.caches)),
+            Section(id: "leftovers", title: "智能体遗留", entries: matching(
+                report.leftovers + space.leftovers.entries(home: FileManager.default.homeDirectoryForCurrentUser))),
         ].filter { !$0.entries.isEmpty }
     }
 
@@ -59,7 +61,6 @@ struct AISpacePane: View {
         let sections = self.sections
         let entries = sections.flatMap(\.entries)
         let inspected = entries.first(where: { $0.id == focusedEntry }) ?? entries.first
-        let largest = entries.map(\.size).max() ?? 0
         WorkspaceSplit {
             VStack(spacing: 0) {
                 PaneBar(title: "占用来源", count: space.hasDiscovered ? entries.count.formatted() : nil) {}
@@ -71,7 +72,13 @@ struct AISpacePane: View {
                         List(selection: $focusedEntry) {
                             ForEach(sections) { section in
                                 SwiftUI.Section {
-                                    ForEach(section.entries) { entryRow($0, largest: largest) }
+                                    ForEach(section.entries) { entry in
+                                        if entry.kind == .processes {
+                                            AISpaceLeftoverSourceRow(entry: entry, space: space, selected: focusedEntry == entry.id)
+                                        } else {
+                                            entryRow(entry)
+                                        }
+                                    }
                                 } header: {
                                     sectionHeader(section)
                                 }
@@ -84,7 +91,9 @@ struct AISpacePane: View {
             VStack(spacing: 0) {
                 PaneBar(title: "占用详情") {}
                 WorkspaceRule()
-                if let entry = inspected {
+                if let entry = inspected, entry.kind == .processes {
+                    AISpaceLeftoversView(space: space).id(entry.id).selectionReveal(entry.id)
+                } else if let entry = inspected {
                     AISpaceDetails(entry: entry, space: space).id(entry.id).selectionReveal(entry.id)
                 } else if space.hasDiscovered {
                     EmptyState(symbol: "cpu", title: store.search.isEmpty ? "没有找到 AI 工具或开发缓存" : "没有匹配的来源",
@@ -125,7 +134,7 @@ struct AISpacePane: View {
         }
     }
 
-    private func entryRow(_ entry: AISpaceEntry, largest: Int64) -> some View {
+    private func entryRow(_ entry: AISpaceEntry) -> some View {
         let leaves = entry.selectableLeaves
         return HStack(spacing: 10) {
             CheckBox(state: space.check(for: leaves), label: "选择 \(entry.name) 的全部可清理项目",
@@ -141,13 +150,11 @@ struct AISpacePane: View {
                 }
             }
             Spacer(minLength: 6)
-            VStack(alignment: .trailing, spacing: 6) {
+            Group {
                 if entry.isMeasured || entry.size > 0 {
                     Text(humanSize(entry.size)).font(.system(size: 12.5, weight: .semibold)).monospacedDigit()
                         .foregroundStyle(entry.isMeasured ? Theme.inkPrimary : Theme.inkTertiary)
                         .contentTransition(.numericText())
-                    SizeMeter(size: entry.size, removable: entry.removableSize, largest: largest)
-                        .opacity(entry.isMeasured ? 1 : 0.45)
                 } else {
                     ProgressView().controlSize(.mini)
                 }
@@ -165,7 +172,8 @@ struct AISpacePane: View {
 
     private func rowCaption(_ entry: AISpaceEntry) -> String {
         guard entry.isMeasured else { return entry.size > 0 ? "正在更新…" : "正在统计…" }
-        return entry.removableSize > 0 ? "可清理 \(humanSize(entry.removableSize))" : "没有可清理的项目"
+        let caption = entry.removableSize > 0 ? "可清理 \(humanSize(entry.removableSize))" : "没有可清理的项目"
+        return space.regrownCaption(for: entry).map { "\(caption) · \($0)" } ?? caption
     }
 
     // MARK: Footer
@@ -249,6 +257,7 @@ private struct AISpaceDetails: View {
                 Text((entry.path.path as NSString).abbreviatingWithTildeInPath)
                     .font(.callout).foregroundStyle(Theme.inkTertiary).lineLimit(1).truncationMode(.middle)
                     .textSelection(.enabled)
+                AISpaceGrowthLine(entry: entry, space: space)
             }
             Spacer(minLength: 0)
             Button { FileInspectionActions.reveal(entry.path) } label: { Label("在访达中显示", systemImage: "folder") }
@@ -338,7 +347,8 @@ private struct AISpaceDetails: View {
                 .accessibilityValue(isCollapsed ? "已折叠" : "已展开")
             }
             if !isCollapsed {
-                Text(safety.explanation).font(.system(size: 11.5)).foregroundStyle(Theme.inkTertiary)
+                Text(entry.kind == .worktrees ? AISpaceLeftoverText.worktreeExplanation(safety) : safety.explanation)
+                    .font(.system(size: 11.5)).foregroundStyle(Theme.inkTertiary)
                     .fixedSize(horizontal: false, vertical: true)
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, leaf in
@@ -405,33 +415,6 @@ private struct AISpaceLeafRow: View {
 }
 
 // MARK: - Small parts
-
-/// A source's size next to the largest one on the page: the bar's length is the size, its green part what
-/// can be cleaned, the rest what stays.
-private struct SizeMeter: View {
-    let size: Int64
-    let removable: Int64
-    let largest: Int64
-
-    private static let width: CGFloat = 64
-
-    var body: some View {
-        let length = largest > 0 ? max(4, Self.width * CGFloat(size) / CGFloat(largest)) : 0
-        let share = size > 0 ? CGFloat(min(removable, size)) / CGFloat(size) : 0
-        Capsule().fill(Theme.meterTrack)
-            .overlay(alignment: .leading) {
-                HStack(spacing: 0) {
-                    Rectangle().fill(Theme.meterReclaim).frame(width: length * share)
-                    Rectangle().fill(Theme.meterKept)
-                }
-                .frame(width: length)
-                .clipShape(Capsule())
-            }
-            .frame(width: Self.width, height: 5)
-            .accessibilityLabel("占用比例")
-            .accessibilityValue("可清理 \(Int((share * 100).rounded()))%")
-    }
-}
 
 private struct RunningBadge: View {
     var body: some View {

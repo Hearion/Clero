@@ -278,36 +278,53 @@ struct RemainsPane: View {
         let sections = store.remainsSections
         let groups = sections.flatMap(\.groups)
         let inspected = groups.first(where: { $0.id == focusedGroup }) ?? groups.first
+        // Remains are only known once every app is listed, so the first scan shows its shape instead of nothing.
+        let firstScan = store.scanning && store.remains.isEmpty
         WorkspaceSplit {
             VStack(spacing: 0) {
-                PaneBar(title: "残留来源", count: groups.count.formatted()) { InventoryOptions(tab: .remains) }
+                PaneBar(title: "残留来源", count: firstScan ? nil : groups.count.formatted()) { InventoryOptions(tab: .remains) }
                 WorkspaceRule()
-                InventoryScroll(selection: focusedGroup) {
-                    List(selection: $focusedGroup) {
-                        ForEach(sections) { section in
-                            if let title = section.title {
-                                Section {
-                                    if !collapsedSections.contains(section.id) {
-                                        ForEach(section.groups) { groupRow($0) }
+                if firstScan {
+                    RemainsSkeleton()
+                } else {
+                    InventoryScroll(selection: focusedGroup) {
+                        List(selection: $focusedGroup) {
+                            ForEach(sections) { section in
+                                if let title = section.title {
+                                    Section {
+                                        if !collapsedSections.contains(section.id) {
+                                            ForEach(section.groups) { groupRow($0) }
+                                        }
+                                    } header: {
+                                        sectionHeader(title, id: section.id)
                                     }
-                                } header: {
-                                    sectionHeader(title, id: section.id)
+                                } else {
+                                    ForEach(section.groups) { groupRow($0) }
                                 }
-                            } else {
-                                ForEach(section.groups) { groupRow($0) }
                             }
-                        }
-                    }.listStyle(.inset).scrollContentBackground(.hidden).background(Theme.surface)
+                        }.listStyle(.inset).scrollContentBackground(.hidden).background(Theme.surface)
+                    }
                 }
             }
         } inspector: {
             VStack(spacing: 0) {
                 PaneBar(title: "残留详情") {}
                 WorkspaceRule()
-                if let group = inspected {
+                if firstScan {
+                    VStack(spacing: 10) {
+                        ProgressView().controlSize(.regular).padding(.bottom, 6)
+                        Text("正在查找残留文件").font(Theme.sectionTitle)
+                        Text(store.scanText).font(.callout).foregroundStyle(Theme.inkSecondary)
+                            .contentTransition(.opacity).animation(.easeOut(duration: 0.2), value: store.scanText)
+                        Text("Clero 会先列出已安装的应用，再找出不属于任何应用的文件，第一次通常需要十几秒。")
+                            .font(.caption).foregroundStyle(Theme.inkTertiary).multilineTextAlignment(.center)
+                            .frame(maxWidth: 300).padding(.top, 4)
+                    }
+                    .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let group = inspected {
                     groupDetails(group).selectionReveal(group.id)
                 } else {
-                    EmptyState(symbol: "tray", title: store.scanning ? "正在扫描残留文件" : "没有匹配的残留文件",
+                    EmptyState(symbol: "tray", title: store.search.isEmpty ? "没有残留文件" : "没有匹配的残留文件",
                                message: store.search.isEmpty ? "已卸载应用留下的文件会显示在这里。" : "换一个搜索词试试。")
                 }
                 BottomBar(tab: .remains, remainsGroup: inspected)
@@ -448,5 +465,42 @@ struct RemainsPane: View {
                 store.preferences.addExclusions([file.path], in: .applications)
             }
         })
+    }
+}
+
+/// Placeholder rows shaped like source rows, shown while the first scan has nothing to list yet.
+private struct RemainsSkeleton: View {
+    private static let widths: [(CGFloat, CGFloat)] = [(118, 70), (86, 62), (140, 70), (102, 54), (74, 66), (128, 58),
+                                                      (94, 70), (112, 62)]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(Self.widths.indices, id: \.self) { index in
+                let (name, size) = Self.widths[index]
+                HStack(spacing: 10) {
+                    RoundedRectangle(cornerRadius: 4.5, style: .continuous).fill(Theme.inset).frame(width: 16, height: 16)
+                        .padding(3)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.inset).frame(width: 30, height: 30)
+                    VStack(alignment: .leading, spacing: 7) {
+                        Capsule().fill(Theme.inset).frame(width: name, height: 9)
+                        Capsule().fill(Theme.inset.opacity(0.7)).frame(width: 64, height: 7)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 7) {
+                        Capsule().fill(Theme.inset).frame(width: size, height: 9)
+                        Capsule().fill(Theme.inset.opacity(0.7)).frame(width: 44, height: 7)
+                    }
+                }
+                .padding(.horizontal, 14).frame(height: 52)
+                // Fades toward the bottom, so it reads as "more coming" rather than as a list of blanks.
+                .opacity(1 - Double(index) / Double(Self.widths.count) * 0.85)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.surface)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("正在查找残留文件")
     }
 }

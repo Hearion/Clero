@@ -52,7 +52,8 @@ struct AISpaceLeaf: Identifiable, Hashable, Sendable {
 }
 
 struct AISpaceEntry: Identifiable, Hashable, Sendable {
-    enum Kind: Hashable, Sendable { case tool, models, cache }
+    /// `worktrees` and `processes` are what agents leave behind; see AISpaceWorktrees and AISpaceLeftovers.
+    enum Kind: Hashable, Sendable { case tool, models, cache, worktrees, processes }
 
     let id: String
     let kind: Kind
@@ -73,9 +74,10 @@ struct AISpaceReport: Sendable {
     var tools: [AISpaceEntry] = []
     var models: [AISpaceEntry] = []
     var caches: [AISpaceEntry] = []
+    var leftovers: [AISpaceEntry] = []
     var scannedAt = Date()
 
-    var entries: [AISpaceEntry] { tools + models + caches }
+    var entries: [AISpaceEntry] { tools + models + caches + leftovers }
     var totalSize: Int64 { entries.reduce(0) { $0 + $1.size } }
     var removableSize: Int64 { entries.reduce(0) { $0 + $1.removableSize } }
 
@@ -474,6 +476,7 @@ struct AISpaceScanner: Sendable {
                     modelLeaf(runtime: runtime, name: "\(publisher.lastPathComponent)/\(folder.lastPathComponent)", folder: folder)
                 }
             }
+        case .flat: leaves = flatModels(in: root, runtime: runtime)
         }
         let size = Self.measure(root).bytes
         guard size > 0 else { return nil }
@@ -486,6 +489,33 @@ struct AISpaceScanner: Sendable {
         return AISpaceLeaf(id: "model:\(runtime.id):\(name)", title: name, path: folder, safety: .optional,
                            size: folderUnit.size, removableSize: folderUnit.size, modified: folderUnit.modified,
                            units: [folderUnit], note: "删除后需要重新下载这个模型。", owner: runtime.id)
+    }
+
+    /// One row per entry of `root`. A file named after another entry plus a suffix is that model's metadata and
+    /// goes with it: llama.cpp keeps `<model>.gguf.json` and `<model>.gguf.etag` next to `<model>.gguf`.
+    private func flatModels(in root: URL, runtime: AIModelRuntime) -> [AISpaceLeaf] {
+        let entries = Self.children(of: root).filter { !$0.lastPathComponent.hasPrefix(".") && Self.kind(of: $0) != nil }
+        let names = entries.map(\.lastPathComponent)
+        var companions: [String: [URL]] = [:]
+        var models: [URL] = []
+        for entry in entries {
+            let name = entry.lastPathComponent
+            // The shortest name it extends is the model itself, never another companion.
+            if Self.kind(of: entry) == .file,
+               let model = names.filter({ name.hasPrefix($0 + ".") }).min(by: { $0.count < $1.count }) {
+                companions[model, default: []].append(entry)
+            } else {
+                models.append(entry)
+            }
+        }
+        return models.map { model in
+            let name = model.lastPathComponent
+            let units = ([model] + (companions[name] ?? [])).map(unit)
+            let size = AISpaceUnit.total(units)
+            return AISpaceLeaf(id: "model:\(runtime.id):\(name)", title: name, path: model, safety: .optional,
+                               size: size, removableSize: size, modified: units.compactMap(\.modified).max(),
+                               units: units, note: "删除后需要重新下载这个模型。", owner: runtime.id)
+        }
     }
 
     /// One row per manifest. Removing a model moves its manifest and the blobs no other manifest names; blobs it
@@ -549,6 +579,13 @@ struct AISpaceScanner: Sendable {
         let leaves = rule.folders.compactMap { relative -> AISpaceLeaf? in
             let folder = url(relative)
             guard Self.kind(of: folder) == .directory else { return nil }
+            guard rule.safety.isRemovable else {
+                // Listed for its size only: no units, so nothing can select or remove it.
+                let measured = Self.measure(folder)
+                guard measured.bytes > 0 else { return nil }
+                return AISpaceLeaf(id: "\(rule.id):\(relative)", title: "~/" + relative, path: folder, safety: rule.safety,
+                                   size: measured.bytes, modified: measured.newest, note: rule.note, owner: rule.id)
+            }
             let units = contents(of: folder, skipping: [])
             let size = AISpaceUnit.total(units)
             guard size > 0 else { return nil }
