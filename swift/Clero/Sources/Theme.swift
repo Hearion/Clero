@@ -21,7 +21,8 @@ enum Theme {
     static let inkPrimary = Color(nsColor: dynamic(light: 0x182749, dark: 0xECEFF4))
     static let inkSecondary = Color(nsColor: dynamic(light: 0x41557C, dark: 0xB7BFCB))
     static let inkTertiary = Color(nsColor: dynamic(light: 0x526589, dark: 0x8E98A8))
-    static let accent = Color(nsColor: dynamic(light: 0x335ACE, dark: 0x3F74E8))
+    // Dark: 0x3768D8 keeps white button text above 4.5:1 (0x3F74E8 was 4.3:1).
+    static let accent = Color(nsColor: dynamic(light: 0x335ACE, dark: 0x3768D8))
     static let accentText = Color(nsColor: dynamic(light: 0x254BAC, dark: 0x9DBBFF))
     static let accentSoft = Color(nsColor: dynamic(light: 0xE6EDFF, dark: 0x25304A))
     static let accentSoftText = Color(nsColor: dynamic(light: 0x234698, dark: 0xC9D8FF))
@@ -36,6 +37,19 @@ enum Theme {
     static let cautionSoft = Color(nsColor: dynamic(light: 0xFBF1DF, dark: 0x332B20))
     static let success = Color(nsColor: dynamic(light: 0x27604B, dark: 0x8FD3B3))
     static let successSoft = Color(nsColor: dynamic(light: 0xE4F3EB, dark: 0x1C3129))
+    /// Glyphs drawn on a solid `success` or `caution` fill. Those fills turn light in dark mode, where white on
+    /// them fell below 2:1.
+    static let onSuccess = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x0F2B20))
+    static let onCaution = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x2E2008))
+
+    /// Body text never goes below 11 pt; `meta` is the floor for paths, dates and counts.
+    static let meta = Font.system(size: 11)
+    static let metaMedium = Font.system(size: 11, weight: .medium)
+
+    /// An animation, or none when the user asked macOS to reduce motion. Usable outside views (stores).
+    static func motion(_ animation: Animation) -> Animation? {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : animation
+    }
 
     /// Softer chart fills for space meters: what can be cleaned, what needs a look, sessions, what stays.
     static let meterReclaim = Color(nsColor: dynamic(light: 0x46A47E, dark: 0x6CC49C))
@@ -120,7 +134,7 @@ struct InfoRow: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(label).foregroundStyle(.secondary)
+            Text(label).foregroundStyle(Theme.inkTertiary)
             Spacer(minLength: 12)
             Text(value).multilineTextAlignment(.trailing).textSelection(.enabled)
         }
@@ -165,7 +179,7 @@ struct EmptyState<Actions: View>: View {
                 .padding(.bottom, 5)
             Text(title).font(Theme.sectionTitle).multilineTextAlignment(.center)
             if let message {
-                Text(message).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Text(message).font(.callout).foregroundStyle(Theme.inkTertiary).multilineTextAlignment(.center)
                     .frame(maxWidth: 320)
             }
             actions
@@ -303,6 +317,7 @@ struct CheckBox: View {
                 }
             }
             .frame(width: 16, height: 16)
+            .keyboardFocusRing(RoundedRectangle(cornerRadius: 6.5, style: .continuous), inset: -2)
             .padding(3).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -331,6 +346,7 @@ struct DestructiveButtonStyle: ButtonStyle {
             .font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
             .padding(.horizontal, 16).frame(minWidth: 76).frame(height: 34)
             .background(Theme.destructive.opacity(configuration.isPressed ? 0.8 : 1), in: Capsule())
+            .keyboardFocusRing(Capsule())
             .opacity(enabled ? 1 : 0.55)
             .contentShape(Rectangle())
     }
@@ -393,7 +409,7 @@ struct InspectorMetrics: View {
             }
             if let pendingNote {
                 Capsule().fill(Theme.inset).frame(height: 12)
-                Text(pendingNote).font(.caption).foregroundStyle(Theme.inkTertiary)
+                Text(pendingNote).font(Theme.meta).foregroundStyle(Theme.inkTertiary)
             } else if !breakdown.isEmpty {
                 storageBar
                     .task(id: isActive ? breakdown.map(\.1) : []) {
@@ -516,7 +532,28 @@ private struct TableHighlightRemover: NSViewRepresentable {
     func updateNSView(_ view: Probe, context: Context) {}
 }
 
+/// The workspace's own focus ring. The system ring is hidden app-wide (`noFocusRing`), so custom controls draw
+/// this one; without it, Full Keyboard Access moved focus with nothing on screen to show where.
+private struct KeyboardFocusRing<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let inset: CGFloat
+    @Environment(\.isFocused) private var focused
+
+    func body(content: Content) -> some View {
+        content.overlay(
+            shape.inset(by: inset).strokeBorder(Theme.accent, lineWidth: 2)
+                .opacity(focused ? 1 : 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        )
+    }
+}
+
 extension View {
+    func keyboardFocusRing<S: InsettableShape>(_ shape: S, inset: CGFloat = -3) -> some View {
+        modifier(KeyboardFocusRing(shape: shape, inset: inset))
+    }
+
     /// Hides the system keyboard focus ring. Rows and controls show focus through their own highlight instead.
     @ViewBuilder func noFocusRing() -> some View {
         if #available(macOS 14.0, *) { focusEffectDisabled() } else { self }
@@ -556,11 +593,12 @@ struct ChipButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 11.5, weight: .semibold))
-            .foregroundStyle(Theme.inkPrimary)
+            .foregroundStyle(configuration.role == .destructive ? Theme.destructiveText : Theme.inkPrimary)
             .lineLimit(1)
             .padding(.horizontal, 11).frame(height: 24)
             .background(Theme.canvas.opacity(configuration.isPressed ? 0.7 : 1), in: Capsule())
             .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+            .keyboardFocusRing(Capsule())
             .opacity(enabled ? 1 : 0.5)
             .contentShape(Capsule())
     }

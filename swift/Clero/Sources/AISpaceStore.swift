@@ -39,6 +39,8 @@ final class AISpaceStore: ObservableObject {
     /// Opens the removal review with the checked units and an optional note; set by the app store.
     var openReview: (([AISpaceRemoval], String?) -> Void)?
     private var scanTask: Task<Void, Never>?
+    /// What the last scan discovered, so a clean-up can measure again only the sources it touched.
+    private var lastSources: [AISpaceScanner.Source] = []
     /// Apps Clero quit for the current clean-up, opened again once the removal is done or cancelled.
     private var appsToReopen: [AISpaceQuit.QuitApp] = []
 
@@ -77,6 +79,7 @@ final class AISpaceStore: ObservableObject {
             let scanner = AISpaceScanner(home: home, now: Date(), running: running)
             let sources = await Task.detached(priority: .userInitiated) { scanner.discover() }.value
             guard !Task.isCancelled, let self else { return }
+            self.lastSources = sources
 
             // List everything at once. A source the last scan measured keeps its numbers (marked as updating)
             // and its place, so a rescan does not make rows jump; a new one starts at the end of its section.
@@ -94,6 +97,8 @@ final class AISpaceStore: ObservableObject {
             self.entries = previous.isEmpty ? listed : Self.sortedBySize(listed)
             self.hasDiscovered = true
 
+            let measuring = AISpaceScanner.measureCache.begin()
+            defer { AISpaceScanner.measureCache.end(measuring) }
             await withTaskGroup(of: (String, AISpaceEntry?).self) { group in
                 var next = 0
                 func startNext() {
@@ -116,7 +121,7 @@ final class AISpaceStore: ObservableObject {
                 }
             }
             guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.3)) { self.entries = Self.sortedBySize(self.entries) }
+            withAnimation(Theme.motion(.easeInOut(duration: 0.3))) { self.entries = Self.sortedBySize(self.entries) }
             self.selection.formIntersection(self.entries.flatMap(\.selectableLeaves).map(\.id))
             self.scanning = false
         }
@@ -251,8 +256,49 @@ final class AISpaceStore: ObservableObject {
             entry.selectableLeaves.contains { leaf in leaf.units.contains { paths.contains($0.url.path) } }
         }
         guard listed else { return }
+        let touched = Set(entries.filter { entry in
+            entry.selectableLeaves.contains { leaf in leaf.units.contains { paths.contains($0.url.path) } }
+        }.map(\.id))
         noteCleanUp(paths)
-        scan()
+        remeasure(touched)
+    }
+
+    /// Measures only the given sources again, after a clean-up. Rescanning the whole page walked every AI tool,
+    /// model and cache folder and ran ps, lsof and git again for a change in one or two of them.
+    /// Falls back to a full scan while one is running or when a source is no longer known.
+    private func remeasure(_ ids: Set<String>) {
+        let sources = lastSources.filter { ids.contains($0.id) }
+        let worktrees = ids.contains(AgentWorktreeScanner.entryID)
+        guard !scanning, sources.count + (worktrees ? 1 : 0) == ids.count else { return scan() }
+        scanTask?.cancel()
+        scanning = true
+        for index in entries.indices where ids.contains(entries[index].id) { entries[index].isMeasured = false }
+        scanTask = Task { [weak self] in
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            let running = await Self.runningOwners()
+            let scanner = AISpaceScanner(home: home, now: Date(), running: running)
+            guard !Task.isCancelled, let self else { return }
+            let measuring = AISpaceScanner.measureCache.begin()
+            defer { AISpaceScanner.measureCache.end(measuring) }
+            await withTaskGroup(of: (String, AISpaceEntry?).self) { group in
+                for source in sources {
+                    group.addTask(priority: .userInitiated) { (source.id, scanner.measure(source)) }
+                }
+                if worktrees {
+                    group.addTask(priority: .userInitiated) {
+                        (AgentWorktreeScanner.entryID, await AgentWorktreeScanner.entry(home: home, now: scanner.now))
+                    }
+                }
+                for await (id, entry) in group {
+                    if Task.isCancelled { group.cancelAll(); break }
+                    self.apply(entry, for: id)
+                }
+            }
+            guard !Task.isCancelled else { return }
+            withAnimation(Theme.motion(.easeInOut(duration: 0.3))) { self.entries = Self.sortedBySize(self.entries) }
+            self.selection.formIntersection(self.entries.flatMap(\.selectableLeaves).map(\.id))
+            self.scanning = false
+        }
     }
 
     /// Ids of the tools and caches whose processes run. When `ps` fails every one counts as running.

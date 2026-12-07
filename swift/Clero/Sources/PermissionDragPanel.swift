@@ -225,11 +225,11 @@ private struct DragTile: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: target.url.path))
+            Image(nsImage: WorkspaceIcons.file(target.url))
                 .resizable().interpolation(.high).frame(width: 36, height: 36)
             VStack(alignment: .leading, spacing: 1) {
                 Text(target.name).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
-                Text("按住拖动").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                Text("按住拖动").font(Theme.meta).foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
             Image(systemName: "hand.draw").font(.system(size: 14)).foregroundStyle(.secondary)

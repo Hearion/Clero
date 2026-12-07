@@ -7,9 +7,9 @@ struct ApplicationCompatibility: OptionSet, Hashable {
     static let legacy32Bit = Self(rawValue: 1 << 0)
     static let launchServicesFlag = Self(rawValue: 1 << 1)
 
-    static func inspectExecutable(at url: URL) -> Self {
+    static func inspectExecutable(at url: URL, info: [String: Any]? = nil) -> Self {
         // Asked of the executable file, not of a cached `Bundle`, so an app updated in place is read again.
-        let executable = BundleInfo.executableURL(at: url)
+        let executable = BundleInfo.executableURL(at: url, info: info)
         let numbers = executable.flatMap { CFBundleCopyExecutableArchitecturesForURL($0 as CFURL) }
         let architectures = Set((numbers as? [NSNumber] ?? []).map(\.int32Value))
         let legacy: Set<Int32> = [CPU_TYPE_I386, CPU_TYPE_POWERPC]

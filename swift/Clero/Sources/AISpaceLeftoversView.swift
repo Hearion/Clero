@@ -64,12 +64,12 @@ struct AISpaceLeftoverSourceRow: View {
             AISpaceIcon(entry: entry, side: 32)
             VStack(alignment: .leading, spacing: 3) {
                 Text(entry.name).lineLimit(1)
-                Text("仍在监听本地端口").font(.caption).foregroundStyle(Theme.inkTertiary).lineLimit(1)
+                Text("仍在监听本地端口").font(Theme.meta).foregroundStyle(Theme.inkTertiary).lineLimit(1)
             }
             Spacer(minLength: 6)
             VStack(alignment: .trailing, spacing: 3) {
                 Text("\(processes.count) 个").font(.system(size: 12.5, weight: .semibold)).monospacedDigit()
-                Text(humanSize(processes.reduce(0) { $0 + $1.memory })).font(.caption).monospacedDigit()
+                Text(humanSize(processes.reduce(0) { $0 + $1.memory })).font(Theme.meta).monospacedDigit()
                     .foregroundStyle(Theme.inkTertiary)
             }
             .frame(width: 76, alignment: .trailing)
@@ -163,7 +163,7 @@ struct AISpaceLeftoversView: View {
                     space.leftovers.selection = check == .all ? [] : Set(processes.map(\.pid))
                 }
                 Text("开发服务器").font(.system(size: 13, weight: .semibold))
-                Text(processes.count.formatted()).font(.caption).monospacedDigit().foregroundStyle(Theme.inkTertiary)
+                Text(processes.count.formatted()).font(Theme.meta).monospacedDigit().foregroundStyle(Theme.inkTertiary)
                 Spacer()
             }
             VStack(alignment: .leading, spacing: 0) {
@@ -198,7 +198,7 @@ struct AISpaceLeftoversView: View {
             VStack(alignment: .trailing, spacing: 2) {
                 Text("已运行 \(AgentLeftovers.durationText(process.elapsed))").font(.system(size: 12))
                     .monospacedDigit().foregroundStyle(Theme.inkSecondary)
-                Text("内存 \(humanSize(process.memory))").font(.system(size: 10.5)).monospacedDigit()
+                Text("内存 \(humanSize(process.memory))").font(Theme.meta).monospacedDigit()
                     .foregroundStyle(Theme.inkTertiary)
             }
         }

@@ -23,10 +23,13 @@ final class DiskSpaceStore: ObservableObject {
     @Published private(set) var wasCancelled = false
     /// Clero has no Full Disk Access: some folders could not be read, and other apps' containers were not opened.
     @Published private(set) var limitedAccess = false
+    /// Installers in Downloads and on the Desktop, at any size, with the installed app each one matches.
+    @Published private(set) var installers: [DiskInstaller] = []
     @Published private(set) var selection = Set<String>()
     @Published var threshold: DiskLargeFileThreshold = .mb500 {
-        // A checked file must stay in sight: raising the limit drops the ones it hides.
-        didSet { selection.formIntersection(largeFiles.filter { $0.size >= threshold.rawValue }.map(\.id)) }
+        // A checked file must stay in sight: raising the limit drops the ones it hides. Installers are listed
+        // whatever their size.
+        didSet { selection.formIntersection(selectableIDs) }
     }
     @Published var sort: DiskFileSort = .sizeDesc
     @Published var kindFilter: DiskFileKind?
@@ -78,7 +81,34 @@ final class DiskSpaceStore: ObservableObject {
         return file.url.deletingLastPathComponent().path == String(folder.id.dropLast("#files".count))
     }
 
-    var selectedFiles: [DiskLargeFile] { listedFiles.filter { selection.contains($0.id) } }
+    private var selectableIDs: Set<String> { Set(listedFiles.map(\.id)).union(installers.map(\.id)) }
+
+    var selectedFiles: [DiskLargeFile] {
+        let listed = listedFiles
+        let ids = Set(listed.map(\.id))
+        return (listed + installers.map(\.file).filter { !ids.contains($0.id) }).filter { selection.contains($0.id) }
+    }
+
+    /// The installers as the page shows them, matching `query`: those whose app is installed first.
+    func installers(matching query: String) -> [DiskInstaller] {
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matching = installers.filter { installer in
+            guard !query.isEmpty else { return true }
+            return installer.file.name.localizedCaseInsensitiveContains(query) ||
+                installer.installedApp?.name.localizedCaseInsensitiveContains(query) == true
+        }
+        return matching.filter { $0.installedApp != nil } + matching.filter { $0.installedApp == nil }
+    }
+
+    var installersSize: Int64 { installers.reduce(0) { $0 + $1.file.size } }
+
+    var redundantInstallers: [DiskInstaller] { installers.filter { $0.installedApp != nil } }
+
+    /// Checks the installers whose app is installed. Unlike other large files these are offered together: each
+    /// one has done its job, and the review still lists every file before anything moves.
+    func selectRedundantInstallers() {
+        selection.formUnion(redundantInstallers.map(\.id))
+    }
 
     var selectedSize: Int64 { selectedFiles.reduce(0) { $0 + $1.size } }
 
@@ -151,6 +181,7 @@ final class DiskSpaceStore: ObservableObject {
             self.limitedAccess = !prepared.granted
             self.replaceLargeFiles(of: scanner.home.path + "#files", with: prepared.listing.files?.largeFiles ?? [])
             self.hasListed = true
+            self.scanInstallers(home: scanner.home)
 
             await withTaskGroup(of: (String, DiskRootResult?).self) { group in
                 var next = 0
@@ -178,9 +209,9 @@ final class DiskSpaceStore: ObservableObject {
             self.activityTask?.cancel()
             let listedIDs = Set(self.folders.map(\.id))
             self.largeFiles.removeAll { !listedIDs.contains($0.rootID) }
-            self.selection.formIntersection(self.listedFiles.map(\.id))
+            self.selection.formIntersection(self.selectableIDs)
             self.volume = usage ?? self.volume
-            withAnimation(.easeInOut(duration: 0.3)) { self.folders = DiskSpaceScanner.largestFirst(self.folders) }
+            withAnimation(Theme.motion(.easeInOut(duration: 0.3))) { self.folders = DiskSpaceScanner.largestFirst(self.folders) }
             self.scanning = false
         }
     }
@@ -201,6 +232,22 @@ final class DiskSpaceStore: ObservableObject {
         }
         scanning = false
         wasCancelled = true
+    }
+
+    private func scanInstallers(home: URL) {
+        Task { [weak self] in
+            let found = await Task.detached(priority: .utility) {
+                InstallerScanner(home: home).scan { url in
+                    // The breakdown row the installer lies under: the home folder's child that holds it.
+                    let relative = url.path.dropFirst(home.path.count + 1)
+                    guard let first = relative.split(separator: "/").first else { return home.path + "#files" }
+                    return home.appendingPathComponent(String(first)).path
+                }
+            }.value
+            guard let self else { return }
+            self.installers = found
+            self.selection.formIntersection(self.selectableIDs)
+        }
     }
 
     private func apply(_ result: DiskRootResult?, for id: String) {
@@ -231,12 +278,30 @@ final class DiskSpaceStore: ObservableObject {
         openReview?(DiskFileSort.sizeDesc.sorted(files))
     }
 
+    /// Called after the Trash was emptied: its row shows what is left in it, and the volume is read again.
+    func didEmptyTrash(remaining: Int64) {
+        if let trash = folders.firstIndex(where: { $0.kind == .trash }) {
+            folders[trash].size = remaining
+            if remaining == 0 { folders[trash].items = 0 }
+        }
+        Task { [weak self] in
+            let usage = await Task.detached(priority: .userInitiated) { DiskVolumeUsage.read(volume: StartupStorage.volume) }.value
+            if let usage { self?.volume = usage }
+        }
+    }
+
     /// Called after a removal batch with the paths it removed. The removed files leave the list and their size
     /// leaves the breakdown, so the page is right again without walking the home folder a second time.
     func didRemove(_ paths: Set<String>) {
-        let removed = largeFiles.filter { paths.contains($0.id) }
+        let large = largeFiles.filter { paths.contains($0.id) }
+        let largeIDs = Set(large.map(\.id))
+        let removed = large + installers.map(\.file).filter { paths.contains($0.id) && !largeIDs.contains($0.id) }
         guard !removed.isEmpty else { return }
-        largeFiles.removeAll { paths.contains($0.id) }
+        // The removed rows fade out and the rest close up, so the change can be followed.
+        withAnimation(Theme.motion(.easeInOut(duration: 0.4))) {
+            largeFiles.removeAll { paths.contains($0.id) }
+            installers.removeAll { paths.contains($0.id) }
+        }
         selection.subtract(paths)
         for file in removed {
             guard let index = folders.firstIndex(where: { $0.id == file.rootID }) else { continue }

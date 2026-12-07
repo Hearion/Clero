@@ -81,9 +81,11 @@ final class ExtensionNewestTracker {
             current.subtracting(previous).filter { key in !hidden.contains(where: key.contains) }
         } ?? []
         let inventory = blocked.isEmpty ? current : current.union(seen ?? [])
+        // Most scans find what the last one did; rewriting an identical file each time only wears the disk.
+        let unchanged = seen == inventory && unreadable == Set(blocked) && lastSaveError == nil
         seen = inventory
         unreadable = Set(blocked)
-        save(inventory)
+        if !unchanged { save(inventory) }
         return added
     }
 

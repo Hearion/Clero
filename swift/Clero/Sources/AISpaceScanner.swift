@@ -672,8 +672,44 @@ struct AISpaceScanner: Sendable {
         }
     }
 
+    /// Folders already measured during the current scan. A source's parts are measured one by one and then the
+    /// whole folder again (session logs, model runtimes, worktrees); with this, the second walk takes the
+    /// measured folders' totals instead of walking them again.
+    final class MeasureCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var active = 0
+        private(set) var generation = 0
+        private var folders: [String: AISpaceMeasurement] = [:]
+
+        /// Each scan starts empty: a scan started after a clean-up must not see sizes from before it.
+        func begin() -> Int {
+            lock.withLock {
+                active += 1
+                generation += 1
+                folders.removeAll()
+                return generation
+            }
+        }
+        func end(_ scan: Int) {
+            lock.withLock {
+                active = max(0, active - 1)
+                if scan == generation { active = 0; folders.removeAll() }
+            }
+        }
+        var current: Int { lock.withLock { active > 0 ? generation : -1 } }
+        func lookup(_ path: String) -> AISpaceMeasurement? { lock.withLock { active > 0 ? folders[path] : nil } }
+        /// Kept only when the measurement began in the scan still running.
+        func store(_ path: String, _ value: AISpaceMeasurement, from scan: Int) {
+            lock.withLock { if active > 0, scan == generation { folders[path] = value } }
+        }
+    }
+
+    static let measureCache = MeasureCache()
+
     /// Space on disk without following links; a file with several hard links inside the path counts once.
     static func measure(_ url: URL, skipping skip: Set<String> = []) -> AISpaceMeasurement {
+        if skip.isEmpty, let cached = measureCache.lookup(url.path) { return cached }
+        let scan = measureCache.current
         var result = AISpaceMeasurement()
         var information = stat()
         guard lstat(url.path, &information) == 0 else { return result }
@@ -686,6 +722,7 @@ struct AISpaceScanner: Sendable {
         result.items = 1
         let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey,
                                       .contentModificationDateKey, .linkCountKey]
+        let keySet = Set(keys)
         guard let walker = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys, options: [],
                                                           errorHandler: { _, _ in true }) else { return result }
         var linked = Set<String>()
@@ -694,7 +731,15 @@ struct AISpaceScanner: Sendable {
                 walker.skipDescendants()
                 continue
             }
-            guard let values = try? item.resourceValues(forKeys: Set(keys)), values.isSymbolicLink != true else { continue }
+            guard let values = try? item.resourceValues(forKeys: keySet), values.isSymbolicLink != true else { continue }
+            if values.isDirectory == true, let cached = measureCache.lookup(item.path),
+               skip.isEmpty || !skip.contains(where: { $0.hasPrefix(item.path + "/") }) {
+                walker.skipDescendants()
+                result.items += cached.items
+                result.bytes += cached.bytes
+                result.newest = later(result.newest, cached.newest)
+                continue
+            }
             result.items += 1
             guard values.isRegularFile == true else { continue }
             if (values.linkCount ?? 1) > 1 {
@@ -705,20 +750,67 @@ struct AISpaceScanner: Sendable {
             result.bytes += Int64(values.totalFileAllocatedSize ?? 0)
             result.newest = later(result.newest, values.contentModificationDate)
         }
+        if skip.isEmpty, scan >= 0 { measureCache.store(url.path, result, from: scan) }
         return result
     }
 
-    /// The first string value of `field` in a JSON-lines file, reading at most its first 256 KB.
+    /// The first string value of `field` in a JSON-lines file, reading at most its first 256 KB. The file is
+    /// read in small pieces until a line has the field (usually the first one), not 256 KB at a time, and the
+    /// answer is kept while the file stays the same: two scanners ask about the same sessions on every scan.
     static func jsonlString(_ file: URL, field: String) -> String? {
+        var info = stat()
+        guard stat(file.path, &info) == 0 else { return nil }
+        let stamp = JSONLStamp(device: info.st_dev, inode: info.st_ino, size: info.st_size,
+                               modified: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec)
+        let key = file.path + "\u{0}" + field
+        if let cached = jsonlCache.withLock({ $0[key] }), cached.stamp == stamp { return cached.value }
+        let value = readJSONLString(file, field: field)
+        jsonlCache.withLock { cache in
+            if cache.count > 4_096 { cache.removeAll() }
+            cache[key] = (stamp, value)
+        }
+        return value
+    }
+
+    private struct JSONLStamp: Equatable {
+        let device: dev_t, inode: ino_t, size: off_t, modified: Int, nanoseconds: Int
+    }
+
+    private static let jsonlCache = JSONLCache()
+
+    private final class JSONLCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: (stamp: JSONLStamp, value: String?)] = [:]
+        func withLock<T>(_ body: (inout [String: (stamp: JSONLStamp, value: String?)]) -> T) -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(&entries)
+        }
+    }
+
+    private static func readJSONLString(_ file: URL, field: String) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: 256 * 1024) else { return nil }
-        for line in data.split(separator: UInt8(ascii: "\n")) {
-            guard let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
-                  let value = object[field] as? String, !value.isEmpty else { continue }
+        let limit = 256 * 1024
+        var pending = Data()
+        var total = 0
+        func value(in line: Data) -> String? {
+            guard !line.isEmpty, let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                  let value = object[field] as? String, !value.isEmpty else { return nil }
             return value
         }
-        return nil
+        while total < limit {
+            guard let chunk = try? handle.read(upToCount: min(16 * 1024, limit - total)), !chunk.isEmpty else { break }
+            total += chunk.count
+            pending.append(chunk)
+            while let newline = pending.firstIndex(of: UInt8(ascii: "\n")) {
+                let line = pending[pending.startIndex..<newline]
+                if let found = value(in: Data(line)) { return found }
+                pending = Data(pending[pending.index(after: newline)...])
+            }
+        }
+        // What is left is the last line inside the limit, possibly cut short.
+        return value(in: pending)
     }
 
     /// A session log, plain (`.jsonl`) or compressed (`.jsonl.zst`).

@@ -227,6 +227,24 @@ private enum Launchd {
         return values
     }
 
+    /// Labels loaded in a domain, from one `launchctl print <domain>`; nil when the domain cannot be read.
+    static func loadedLabels(_ domain: String) -> Set<String>? {
+        guard let output = try? run(["print", domain]), output.status == 0 else { return nil }
+        var labels = Set<String>()
+        var inServices = false
+        for line in output.text.components(separatedBy: .newlines) {
+            if !inServices {
+                if line == "\tservices = {" { inServices = true }
+                continue
+            }
+            if line.hasPrefix("\t}") { return labels }
+            guard let tab = line.lastIndex(of: "\t") else { continue }
+            let label = line[line.index(after: tab)...].trimmingCharacters(in: .whitespaces)
+            if !label.isEmpty { labels.insert(label) }
+        }
+        return inServices ? labels : nil
+    }
+
     static func service(_ domain: String, _ label: String) throws -> Service? {
         let output = try run(["print", "\(domain)/\(label)"])
         if output.status != 0 && (output.status == 113 || output.text.contains("Could not find service") ||
@@ -728,6 +746,9 @@ private struct StartupRuntimeProbe {
     }
 
     private var results: [String: Lookup] = [:]
+    /// Loaded labels per domain. A label missing from its domain is not loaded, the same answer `launchctl
+    /// print domain/label` gives, so only loaded ones need a process of their own: one per item before.
+    private var loaded: [String: Set<String>?] = [:]
 
     mutating func jobStatus(_ job: LaunchJob, kind: StartupKind, path: URL, executable: URL? = nil)
         -> (domain: String, loaded: Bool?, running: Bool?, labelConflict: StartupLabelConflict?) {
@@ -747,6 +768,10 @@ private struct StartupRuntimeProbe {
                          owner: RemovalTarget? = nil, hostCopies: [AppBundleCopy] = [])
         -> (loaded: Bool?, running: Bool?, labelConflict: StartupLabelConflict?) {
         let key = "\(domain)/\(label)"
+        if loaded[domain] == nil { loaded[domain] = Launchd.loadedLabels(domain) }
+        if results[key] == nil, let labels = loaded[domain] ?? nil, !labels.contains(label) {
+            results[key] = .absent
+        }
         if results[key] == nil {
             do { results[key] = try Launchd.service(domain, label).map(Lookup.service) ?? .absent }
             catch { results[key] = .unavailable }

@@ -121,7 +121,34 @@ final class TrashFolderWatcher {
 
     private var timer: Timer?
     private var seen: [Location: Set<RemovalTarget>] = [:]
+    /// The folder as it was when it was last listed. An unchanged folder is not listed again: the watcher runs
+    /// every two seconds all day, and listing meant a stat of every app in the Trash each time.
+    private var stamps: [Location: FolderStamp] = [:]
     private var unavailable = false
+
+    private struct FolderStamp: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let modified: timespec
+        let listedAt: Date
+
+        static func == (a: Self, b: Self) -> Bool {
+            a.device == b.device && a.inode == b.inode
+                && a.modified.tv_sec == b.modified.tv_sec && a.modified.tv_nsec == b.modified.tv_nsec
+        }
+
+        static func current(of folder: URL) -> Self? {
+            var info = stat()
+            guard lstat(folder.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { return nil }
+            return Self(device: info.st_dev, inode: info.st_ino, modified: info.st_mtimespec, listedAt: Date())
+        }
+
+        /// Whether the earlier listing still holds: same folder, same modification time, and the listing was
+        /// taken well after that time, since some volumes keep it in whole seconds only.
+        func stillDescribes(_ now: Self) -> Bool {
+            self == now && listedAt.timeIntervalSince1970 - Double(modified.tv_sec) > 2
+        }
+    }
 
     nonisolated static func contains(_ url: URL) -> Bool {
         let path = url.standardizedFileURL.path
@@ -179,6 +206,7 @@ final class TrashFolderWatcher {
         timer?.invalidate()
         timer = nil
         seen.removeAll()
+        stamps.removeAll()
         unavailable = false
     }
 
@@ -204,9 +232,16 @@ final class TrashFolderWatcher {
         var readError = false
         for location in [Location(folder: Self.folder)] + Self.externalLocations() {
             let contents: Set<RemovalTarget>
+            let stamp = FolderStamp.current(of: location.folder)
+            if let stamp, let previous = seen[location], stamps[location]?.stillDescribes(stamp) == true {
+                current[location] = previous
+                continue
+            }
             do {
                 contents = try read(location.folder)
+                stamps[location] = stamp
             } catch {
+                stamps[location] = nil
                 // Keep the last listing: a location that briefly cannot be read is not a new baseline.
                 readError = true
                 current[location] = seen[location]
@@ -220,6 +255,7 @@ final class TrashFolderWatcher {
         }
         let changed = current != seen
         seen = current
+        stamps = stamps.filter { current[$0.key] != nil }
         if changed { onChange(added) }
         if unavailable != readError {
             unavailable = readError

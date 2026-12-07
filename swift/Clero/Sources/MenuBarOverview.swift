@@ -92,7 +92,7 @@ struct MenuBarOverview: View {
                     }
                 }
             Text("最近 \(Self.historyLength) 秒 · 全部核心")
-                .font(.system(size: 10.5)).foregroundStyle(Theme.inkTertiary)
+                .font(Theme.meta).foregroundStyle(Theme.inkTertiary)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("CPU 负载 \(usage?.cpu.map(percent) ?? "读取中")")
@@ -105,7 +105,7 @@ struct MenuBarOverview: View {
             capacityFigure(memory)
             UsageBar(fraction: memory?.fraction, tint: memoryTint, height: 5)
             Text(memory.map { "可用 " + bytes($0.available, style: .memory) } ?? "—")
-                .font(.system(size: 10.5).monospacedDigit()).foregroundStyle(Theme.inkTertiary)
+                .font(Theme.meta.monospacedDigit()).foregroundStyle(Theme.inkTertiary)
             Spacer(minLength: 0)
             ramAction
         }
@@ -118,9 +118,9 @@ struct MenuBarOverview: View {
             capacityFigure(storage?.capacity)
             UsageBar(fraction: storage?.capacity.fraction, tint: diskTint, height: 5)
             Text(storage.map { "可用 " + bytes($0.capacity.available) } ?? "—")
-                .font(.system(size: 10.5).monospacedDigit()).foregroundStyle(Theme.inkTertiary)
+                .font(Theme.meta.monospacedDigit()).foregroundStyle(Theme.inkTertiary)
             Spacer(minLength: 0)
-            Text(storage?.name ?? " ").font(.system(size: 10.5)).foregroundStyle(Theme.inkTertiary)
+            Text(storage?.name ?? " ").font(Theme.meta).foregroundStyle(Theme.inkTertiary)
                 .lineLimit(1).frame(minHeight: 24, alignment: .bottomLeading)
         }
     }

@@ -40,6 +40,8 @@ struct PreferencesView: View {
     }
 
     @EnvironmentObject private var store: AppStore
+    /// In the settings window the window's close button ends editing, so there is no "Done" footer.
+    var inWindow = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var sidebarSelection
     @State private var locationSelection = Set<String>()
@@ -93,17 +95,19 @@ struct PreferencesView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .selectionReveal(store.preferencesSection)
-                VStack(spacing: 0) {
-                    WorkspaceRule()
-                    HStack {
-                        Spacer()
-                        Button("完成") { store.showPreferences = false }
-                            .buttonStyle(WorkspaceButtonStyle(prominent: true, large: true))
-                            .keyboardShortcut(.defaultAction)
+                if !inWindow {
+                    VStack(spacing: 0) {
+                        WorkspaceRule()
+                        HStack {
+                            Spacer()
+                            Button("完成") { store.showPreferences = false }
+                                .buttonStyle(WorkspaceButtonStyle(prominent: true, large: true))
+                                .keyboardShortcut(.defaultAction)
+                        }
+                        .padding(.horizontal, 22).padding(.vertical, 12)
                     }
-                    .padding(.horizontal, 22).padding(.vertical, 12)
+                    .background(Theme.surface)
                 }
-                .background(Theme.surface)
             }
             .background(Theme.surface)
         }
@@ -182,7 +186,7 @@ struct PreferencesView: View {
                     SettingsDivider(inset: 49)
                 }
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { showsAutomaticFolders.toggle() }
+                    withAnimation(Theme.motion(.easeInOut(duration: 0.18))) { showsAutomaticFolders.toggle() }
                 } label: {
                     HStack(spacing: 11) {
                         Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
@@ -273,7 +277,7 @@ struct PreferencesView: View {
                                     wash: permanent ? Theme.destructiveSoft : Theme.accentSoft) {
                             Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                                 .font(.system(size: 17))
-                                .foregroundStyle(selected ? Theme.accent : Theme.controlBorder.opacity(0.6))
+                                .foregroundStyle(selected ? Theme.accent : Theme.controlBorder)
                         }
                         .contentShape(Rectangle())
                     }
@@ -412,8 +416,9 @@ struct PreferencesView: View {
                 SettingsRow(symbol: "arrow.counterclockwise", title: "重置设置",
                             detail: "恢复默认设置，并清空手动添加的扫描位置和排除项。",
                             tint: Theme.destructiveText, wash: Theme.destructiveSoft) {
-                    Button("重置…") { showReset = true }
-                        .buttonStyle(WorkspaceButtonStyle()).foregroundStyle(Theme.destructiveText)
+                    // The role colours the label: the style's own colour overrode a foreground set from outside.
+                    Button("重置…", role: .destructive) { showReset = true }
+                        .buttonStyle(WorkspaceButtonStyle())
                 }
             }
         }

@@ -193,7 +193,10 @@ private struct SigningIdentity {
         var requirement: SecRequirement?
         guard SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess,
               let requirement else { return false }
-        let flags = SecCSFlags(rawValue: UInt32(kSecCSCheckAllArchitectures) | (1 << 29)) // kSecCSNoNetworkAccess
+        // Who signed it is the question, so the executable's signature is enough: hashing every resource read
+        // whole app bundles (Docker, Chrome: gigabytes) on each scan.
+        let flags = SecCSFlags(rawValue: UInt32(kSecCSCheckAllArchitectures) | UInt32(kSecCSDoNotValidateResources)
+                                   | (1 << 29)) // kSecCSNoNetworkAccess
         return SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
     }
 }

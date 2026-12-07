@@ -66,6 +66,15 @@ struct RemainsOrigin: Hashable {
         }
     }
 
+    /// Some vendors keep shared state under their bare name, outside any app's identifier: JetBrains' daemon and
+    /// Toolbox write `jetbrains.*` preferences for every IDE. Such a domain belongs to the vendor while any of its
+    /// apps (`com.<vendor>.*`) is installed; the daemon rewrites it right after it is removed anyway.
+    static func installedVendorPrefix(of id: String) -> String? {
+        let vendors = ["jetbrains"]
+        guard let vendor = id.split(separator: ".").first.map(String.init), vendors.contains(vendor) else { return nil }
+        return "com.\(vendor)."
+    }
+
     static func namedLibraryIdentifier(folder: String, name: String) -> String? {
         switch (folder, name.lowercased()) {
         case ("Application Support", "chromium"): return "org.chromium.chromium"
@@ -317,7 +326,7 @@ struct RemainsPane: View {
                         Text(store.scanText).font(.callout).foregroundStyle(Theme.inkSecondary)
                             .contentTransition(.opacity).animation(.easeOut(duration: 0.2), value: store.scanText)
                         Text("Clero 会先列出已安装的应用，再找出不属于任何应用的文件，第一次通常需要十几秒。")
-                            .font(.caption).foregroundStyle(Theme.inkTertiary).multilineTextAlignment(.center)
+                            .font(Theme.meta).foregroundStyle(Theme.inkTertiary).multilineTextAlignment(.center)
                             .frame(maxWidth: 300).padding(.top, 4)
                     }
                     .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -366,7 +375,7 @@ struct RemainsPane: View {
                 Text(group.displayName).lineLimit(1)
                 if let date = group.modified {
                     Text(date.formatted(Self.modifiedFormat))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(Theme.meta).foregroundStyle(Theme.inkTertiary)
                 }
             }
             Spacer()
@@ -388,8 +397,9 @@ struct RemainsPane: View {
         let kinds = RemainsGroup.kindOrder.filter { byKind[$0] != nil }
         let extra = byKind.keys.filter { !RemainsGroup.kindOrder.contains($0) }.sorted()
         let counts = group.files.reduce(into: FileCounts()) { $0.add($1.counts) }
+        // Lazy: a cache folder's source can hold thousands of files, and only the visible rows need building.
         return ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            LazyVStack(alignment: .leading, spacing: 18) {
                 InspectorHeading(title: group.displayName, subtitle: group.id) {
                     SourceBadge(name: group.displayName, side: 52)
                 }
@@ -408,12 +418,12 @@ struct RemainsPane: View {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 6) {
                                 selectionButton(kind, files: files)
-                                Text(kind).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+                                Text(kind).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.inkTertiary)
                                     .accessibilityAddTraits(.isHeader)
                                 Spacer()
-                                Text(files.count.formatted()).font(.caption).monospacedDigit().foregroundStyle(Theme.inkTertiary)
+                                Text(files.count.formatted()).font(Theme.meta).monospacedDigit().foregroundStyle(Theme.inkTertiary)
                             }
-                            VStack(alignment: .leading, spacing: 10) {
+                            LazyVStack(alignment: .leading, spacing: 10) {
                                 ForEach(Array(files.enumerated()), id: \.element.id) { index, file in
                                     if index > 0 { Divider() }
                                     if file.isDirectory && file.counts.total > 1 {
@@ -456,7 +466,7 @@ struct RemainsPane: View {
                     .lineLimit(1).truncationMode(.middle)
             }
             Spacer()
-            Text(humanSize(file.size)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            Text(humanSize(file.size)).font(Theme.meta).monospacedDigit().foregroundStyle(Theme.inkTertiary)
         }
         .help(file.path.path)
         .modifier(FileInspectionRow(url: file.path, removal: removable ? selection : nil) {

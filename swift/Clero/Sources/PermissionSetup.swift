@@ -114,7 +114,8 @@ struct PermissionSetupSheet: View {
                         .shadow(color: Theme.cardShadow, radius: 6, y: 2)
                     Image(systemName: status.missingRequired == 0 ? "checkmark.circle.fill" : "lock.circle.fill")
                         .font(.system(size: 22))
-                        .foregroundStyle(.white, status.missingRequired == 0 ? Theme.success : Theme.accent)
+                        .foregroundStyle(status.missingRequired == 0 ? Theme.onSuccess : Theme.onAccent,
+                                         status.missingRequired == 0 ? Theme.success : Theme.accent)
                         .background(Circle().fill(Theme.canvas).padding(2))
                         .offset(x: 6, y: 5)
                 }
@@ -361,7 +362,7 @@ struct PermissionRow<Detail: View, Actions: View>: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 7) {
                     Text(title).font(.system(size: 13.5, weight: .semibold))
-                    Text(tag).font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.inkTertiary)
+                    Text(tag).font(Theme.metaMedium).foregroundStyle(Theme.inkTertiary)
                         .padding(.horizontal, 6).padding(.vertical, 1.5)
                         .background(Theme.inset, in: Capsule())
                     Spacer(minLength: 6)

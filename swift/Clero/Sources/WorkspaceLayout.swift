@@ -15,8 +15,36 @@ enum WorkspaceIcons {
         return icon
     }
 
+    private static let thumbnails = NSCache<NSString, NSImage>()
+
+    /// The file's icon drawn once into a bitmap of `side` points. A workspace icon holds representations up to
+    /// 1024 pixels, and a scrolling list that scales one of those for every row it brings in stutters.
+    static func thumbnail(_ url: URL, side: CGFloat) -> NSImage {
+        let key = "\(Int(side))|\(url.path)" as NSString
+        if let image = thumbnails.object(forKey: key) { return image }
+        let source = file(url)
+        let pixels = Int((side * max(2, NSScreen.main?.backingScaleFactor ?? 2)).rounded())
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return source }
+        // The context was made while the bitmap's size still equalled its pixels, so it draws in pixels.
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        context.imageInterpolation = .high
+        source.draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels), from: .zero, operation: .sourceOver, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        bitmap.size = NSSize(width: side, height: side)
+        let image = NSImage(size: bitmap.size)
+        image.addRepresentation(bitmap)
+        thumbnails.countLimit = 2048
+        thumbnails.setObject(image, forKey: key)
+        return image
+    }
+
     static func invalidate() {
         files.removeAllObjects()
+        thumbnails.removeAllObjects()
     }
 }
 
@@ -234,7 +262,70 @@ enum SlimScrollers {
 }
 
 extension NSScroller {
-    @objc class func cleroPreferredScrollerStyle() -> NSScroller.Style { .overlay }
+    /// Slim overlay scrollers, except when the user chose to always show scroll bars in System Settings:
+    /// that choice is an accessibility one and wins.
+    @objc class func cleroPreferredScrollerStyle() -> NSScroller.Style {
+        UserDefaults.standard.string(forKey: "AppleShowScrollBars") == "Always" ? .legacy : .overlay
+    }
+}
+
+/// Eases mouse-wheel scrolling. A wheel moves a list in fixed steps, one jump per notch; here each notch becomes a
+/// short glide, and notches that follow quickly add to the glide under way. Trackpads and the Magic Mouse already
+/// send continuous deltas with momentum, so their events, horizontal scrolling and Reduce Motion keep the
+/// system behaviour. Every SwiftUI `List` and `ScrollView` in the app is an NSScrollView, so this covers all of them.
+enum SmoothWheelScrolling {
+    /// Points per notch. macOS accelerates fast spins by reporting larger deltas, which this scales with.
+    static let step: CGFloat = 46
+    static let duration: TimeInterval = 0.2
+
+    static func install() {
+        guard let original = class_getInstanceMethod(NSScrollView.self, #selector(NSScrollView.scrollWheel(with:))),
+              let replacement = class_getInstanceMethod(NSScrollView.self, #selector(NSScrollView.cleroScrollWheel(with:)))
+        else { return }
+        method_exchangeImplementations(original, replacement)
+    }
+
+    fileprivate static var targets = [ObjectIdentifier: NSPoint]()
+}
+
+extension NSScrollView {
+    /// After the exchange this name runs the system's own `scrollWheel(with:)`.
+    @objc func cleroScrollWheel(with event: NSEvent) {
+        let vertical = abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX)
+        guard !event.hasPreciseScrollingDeltas, event.phase.isEmpty, event.momentumPhase.isEmpty, vertical,
+              !event.modifierFlags.contains(.shift), hasVerticalScroller || verticalScrollElasticity != .none,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let document = documentView else {
+            cleroScrollWheel(with: event)
+            return
+        }
+        let clip = contentView
+        let key = ObjectIdentifier(self)
+        let start = SmoothWheelScrolling.targets[key] ?? clip.bounds.origin
+        let distance = event.scrollingDeltaY * SmoothWheelScrolling.step
+        var proposed = start
+        proposed.y += document.isFlipped ? -distance : distance
+        let target = clip.constrainBoundsRect(NSRect(origin: proposed, size: clip.bounds.size)).origin
+        // At either end there is nowhere to glide: let the system handle it, so an enclosing scroll view can take
+        // the event and the edge can bounce.
+        guard abs(target.y - clip.bounds.origin.y) > 0.5 else {
+            cleroScrollWheel(with: event)
+            return
+        }
+        SmoothWheelScrolling.targets[key] = target
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = SmoothWheelScrolling.duration
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.61, 0.36, 1)
+            clip.animator().setBoundsOrigin(target)
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if SmoothWheelScrolling.targets[key] == target { SmoothWheelScrolling.targets[key] = nil }
+                self.reflectScrolledClipView(clip)
+            }
+        }
+        reflectScrolledClipView(clip)
+    }
 }
 
 /// A page body as two floating cards: the list on the left, details on the right.
@@ -382,10 +473,12 @@ struct WorkspaceButtonStyle: ButtonStyle {
             .lineLimit(1)
             .padding(.horizontal, large ? 16 : prominent ? 14 : 10)
             .frame(minWidth: large ? 76 : 32, minHeight: large ? 34 : 32)
-            .foregroundStyle(prominent ? Theme.onAccent : Theme.inkPrimary)
+            .foregroundStyle(prominent ? Theme.onAccent
+                             : configuration.role == .destructive ? Theme.destructiveText : Theme.inkPrimary)
             .background(prominent ? Theme.accent : Theme.canvas, in: Capsule())
             .overlay(Capsule()
                 .strokeBorder(prominent ? Color.clear : Theme.hairline, lineWidth: 1))
+            .keyboardFocusRing(Capsule())
             .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.48)
             .contentShape(Rectangle())
     }

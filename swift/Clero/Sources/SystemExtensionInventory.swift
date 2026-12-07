@@ -101,7 +101,9 @@ enum SystemExtensionInventory {
 
     private static func verifiedSigning(of url: URL, identifier: String) -> (team: String, redistributable: Bool)? {
         let noNetworkAccess: UInt32 = 1 << 29
-        let validationFlags = SecCSFlags(rawValue: UInt32(kSecCSCheckAllArchitectures) | noNetworkAccess)
+        // Only the signer matters here; validating every resource would read the whole host app on each scan.
+        let validationFlags = SecCSFlags(rawValue: UInt32(kSecCSCheckAllArchitectures)
+                                             | UInt32(kSecCSDoNotValidateResources) | noNetworkAccess)
         let informationFlags = SecCSFlags(rawValue: UInt32(kSecCSSigningInformation))
         var code: SecStaticCode?
         var requirement: SecRequirement?

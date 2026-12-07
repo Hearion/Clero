@@ -25,6 +25,12 @@ struct PackageReceiptInventory {
             original = file
         }
 
+        /// Identity of this version of the file, as `isCurrent` compares it.
+        var stamp: [Int64] {
+            [Int64(original.st_dev), Int64(bitPattern: UInt64(original.st_ino)), Int64(original.st_size),
+             Int64(original.st_ctimespec.tv_sec), Int64(original.st_ctimespec.tv_nsec)]
+        }
+
         var isCurrent: Bool {
             guard let file = PackageReceiptInventory.trustedStatus(url, type: S_IFREG) else { return false }
             return file.st_dev == original.st_dev && file.st_ino == original.st_ino &&
@@ -72,6 +78,55 @@ struct PackageReceiptInventory {
 
     private static let listings = ListingCache()
 
+    /// The listings kept between launches. Without it every launch ran `lsbom` once per receipt (hundreds of
+    /// processes reading every bill of materials). An entry is used only while both receipt files still have the
+    /// stamps it was made from; only the few paths the matching needs are stored.
+    private struct StoredListing: Codable {
+        let bom: [Int64]
+        let plist: [Int64]
+        let files: [String: [Int64]]
+    }
+
+    private final class StoredListings: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: StoredListing]
+        private var changed = false
+        let url: URL
+
+        init(url: URL) {
+            self.url = url
+            entries = (try? Data(contentsOf: url))
+                .flatMap { try? PropertyListDecoder().decode([String: StoredListing].self, from: $0) } ?? [:]
+        }
+
+        subscript(path: String) -> StoredListing? {
+            get { lock.withLock { entries[path] } }
+            set { lock.withLock { entries[path] = newValue; changed = true } }
+        }
+
+        func keep(_ paths: Set<String>) {
+            lock.withLock {
+                let kept = entries.filter { paths.contains($0.key) }
+                if kept.count != entries.count { entries = kept; changed = true }
+            }
+        }
+
+        /// Writes only when something changed since the last save.
+        func saveIfChanged() {
+            let snapshot: [String: StoredListing]? = lock.withLock {
+                guard changed else { return nil }
+                changed = false
+                return entries
+            }
+            guard let snapshot, let data = try? PropertyListEncoder().encode(snapshot) else { return }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    private static let stored = StoredListings(url: FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/local.clero/receipt-listings.plist"))
+
     private let packages: [Package]
 
     init() {
@@ -84,7 +139,9 @@ struct PackageReceiptInventory {
         let receipts = files.filter { $0.pathExtension == "plist" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
         Self.listings.keep(Set(receipts.map(\.path)))
+        Self.stored.keep(Set(receipts.map(\.path)))
         packages = receipts.concurrentMap(Self.readPackage).compactMap { $0 }
+        Self.stored.saveIfChanged()
     }
 
     /// Matches the current installed bundle, including its primary executable.
@@ -128,6 +185,18 @@ struct PackageReceiptInventory {
 
     private static func readPackage(_ plistURL: URL) -> Package? {
         if let known = listings[plistURL.path], known.bom.isCurrent, known.plist.isCurrent { return known.package }
+        let bomURL = plistURL.deletingPathExtension().appendingPathExtension("bom")
+        if let saved = stored[plistURL.path], let plistFile = ReceiptFile(plistURL), let bomFile = ReceiptFile(bomURL),
+           saved.plist == plistFile.stamp, saved.bom == bomFile.stamp {
+            var files: [String: PayloadFile] = [:]
+            for (path, value) in saved.files where value.count == 2 {
+                files[path] = PayloadFile(size: value[0], checksum: UInt32(truncatingIfNeeded: value[1]))
+            }
+            let package = files.isEmpty ? nil : Package(receipt: Receipt(bomURL: bomURL, plistURL: plistURL),
+                                                        bom: bomFile, plist: plistFile, files: files)
+            listings[plistURL.path] = Listing(bom: bomFile, plist: plistFile, package: package)
+            return package
+        }
         let identifier = plistURL.deletingPathExtension().lastPathComponent
         guard !identifier.isEmpty,
               let plistFile = ReceiptFile(plistURL),
@@ -139,7 +208,6 @@ struct PackageReceiptInventory {
         guard !prefix.contains(where: { $0 == "." || $0 == ".." }) else { return nil }
         let base = prefix.isEmpty ? "" : "/" + prefix.joined(separator: "/")
 
-        let bomURL = plistURL.deletingPathExtension().appendingPathExtension("bom")
         guard let bomFile = ReceiptFile(bomURL),
               let listing = bomListing(bomURL) else { return nil }
         var files: [String: PayloadFile] = [:]
@@ -169,6 +237,8 @@ struct PackageReceiptInventory {
         let package = files.isEmpty ? nil : Package(receipt: Receipt(bomURL: bomURL, plistURL: plistURL),
                                                     bom: bomFile, plist: plistFile, files: files)
         listings[plistURL.path] = Listing(bom: bomFile, plist: plistFile, package: package)
+        stored[plistURL.path] = StoredListing(bom: bomFile.stamp, plist: plistFile.stamp,
+                                              files: files.mapValues { [$0.size, Int64($0.checksum)] })
         return package
     }
 

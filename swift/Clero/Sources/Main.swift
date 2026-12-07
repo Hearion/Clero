@@ -261,6 +261,7 @@ struct FileRemovalFailure: Identifiable {
 
 struct RemovalProgress {
     let total: Int
+    let started = ContinuousClock.now
     var processed = 0
     var currentPath: String?
     var stopRequested = false
@@ -504,6 +505,10 @@ enum AppsFilter: String, CaseIterable, Identifiable {
 
 final class Scanner {
     static let shared = Scanner()
+    /// Sizes measured during one `applications()` scan. A folder found for several apps (versions not yet
+    /// combined, a shared vendor folder) was otherwise walked once per app.
+    private let measurementLock = NSLock()
+    private var scanMeasurements: [String: FileMeasurement]?
     static let feishuBundleID = "com.electron.lark"
     private static let feishuProcessSupportPaths = [
         "Library/Application Support/LarkShell/first_party_sets.db",
@@ -548,6 +553,8 @@ final class Scanner {
                       onScanError: ((URL, Error) -> Void)? = nil,
                       onBrokenAliases: (([DepRecord]) -> Void)? = nil,
                       onDiscovered: (([AppRecord]) -> Void)? = nil) -> [AppRecord] {
+        measurementLock.withLock { scanMeasurements = [:] }
+        defer { measurementLock.withLock { scanMeasurements = nil } }
         // Neither depends on which apps are found, so both run while the folders are searched.
         let pendingFlags = Background { ApplicationCompatibility.registeredIncompatibilities() }
         let pendingReceipts = Background { PackageReceiptInventory() }
@@ -670,10 +677,24 @@ final class Scanner {
         let claims = result.reduce(into: [String: Int]()) { counts, app in
             for item in app.dependencies { counts[item.id, default: 0] += 1 }
         }
+        // A folder matched by name alone (a web app called "Google") can hold another app's data
+        // (Google/Chrome). It is never offered when it contains something another app claims.
+        var ancestorOwners = [String: Set<Int>]()
+        for index in result.indices {
+            for item in result[index].dependencies {
+                var parent = item.path.standardizedFileURL.path
+                while let slash = parent.lastIndex(of: "/"), slash != parent.startIndex {
+                    parent = String(parent[..<slash])
+                    ancestorOwners[parent, default: []].insert(index)
+                }
+            }
+        }
         for index in result.indices {
             for item in result[index].dependencies.indices {
-                let id = result[index].dependencies[item].id
-                if claims[id, default: 0] > 1 {
+                let dependency = result[index].dependencies[item]
+                let containsOthers = ancestorOwners[dependency.path.standardizedFileURL.path]?
+                    .contains { $0 != index } ?? false
+                if claims[dependency.id, default: 0] > 1 || containsOthers {
                     result[index].dependencies[item].selectable = false
                 }
             }
@@ -786,7 +807,7 @@ final class Scanner {
         let metadata = MDItemCreateWithURL(kCFAllocatorDefault, url as CFURL)
         let indexed = metadata.flatMap { MDItemCopyAttributes($0, Self.appMetadataKeys as CFArray) as? [String: Any] } ?? [:]
         return AppRecord(id: url.path, name: name, originalName: originalName, path: url, bundleID: bundleID,
-                         identity: identity, bundleRevision: revision, version: version, compatibility: .inspectExecutable(at: url),
+                         identity: identity, bundleRevision: revision, version: version, compatibility: .inspectExecutable(at: url, info: info),
                          size: bundleSize(at: url, indexed: indexed, bundleInfo: info),
                          primaryLastOpened: indexed[kMDItemLastUsedDate as String] as? Date,
                          isSystem: url.path.hasPrefix("/System/"), isAppStore: fm.fileExists(atPath: url.appendingPathComponent("Contents/_MASReceipt/receipt").path),
@@ -811,7 +832,7 @@ final class Scanner {
             }
         }
 
-        guard let executable = BundleInfo.executableURL(at: url), executable.path.hasPrefix(url.path + "/"),
+        guard let executable = BundleInfo.executableURL(at: url, info: bundleInfo), executable.path.hasPrefix(url.path + "/"),
               FileIdentity.hasDirectPath(executable),
               let disk = try? executable.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               disk.isRegularFile == true, let executableSize = disk.fileSize else { return size.int64Value }
@@ -1110,7 +1131,15 @@ final class Scanner {
               values.isSymbolicLink == false,
               values.isDirectory == true || values.isRegularFile == true else { return nil }
         let target = selectable ? RemovalTarget(url) : nil
-        let measurement = FileMeasurement.read(at: url, using: fm, inventoryRoot: values)
+        let measurement: FileMeasurement
+        if let cached = measurementLock.withLock({ scanMeasurements?[url.path] }) {
+            measurement = cached
+        } else {
+            measurement = FileMeasurement.read(at: url, using: fm, inventoryRoot: values)
+            measurementLock.withLock {
+                if scanMeasurements != nil { scanMeasurements?[url.path] = measurement }
+            }
+        }
         return DepRecord(id: url.path, name: name ?? url.lastPathComponent, path: url, kind: kind,
                          size: measurement.bytes, isDirectory: values.isDirectory == true,
                          counts: measurement.counts, selectable: target != nil, removalTarget: target)
@@ -1439,6 +1468,9 @@ final class Scanner {
         func isOrphaned(_ id: String) -> Bool {
             guard !RemainsOrigin.isSharedIdentifier(id) else { return false }
             if let owner = RemainsOrigin.installedOwner(of: id), ids.contains(owner) { return false }
+            if let prefix = RemainsOrigin.installedVendorPrefix(of: id), ids.contains(where: { $0.hasPrefix(prefix) }) {
+                return false
+            }
             guard !ids.contains(where: { id == $0 || id.hasPrefix($0 + ".") || $0.hasPrefix(id + ".") }) else { return false }
             if let owned = registeredOwnership[id] { return !owned }
             if descendantIDs == nil { descendantIDs = registeredDescendantApplicationIDs() }
@@ -1729,9 +1761,8 @@ final class AppStore: ObservableObject {
     let navigation = WorkspaceNavigation()
     let maintenance = MaintenanceSession()
     let aiSpace = AISpaceStore()
-    private var aiSpaceSummary: AnyCancellable?
     let diskSpace = DiskSpaceStore()
-    private var diskSpaceSummary: AnyCancellable?
+    let trashBin = TrashBin()
     var tab: Tab {
         get { navigation.tab }
         set { if navigation.tab != newValue { navigation.tab = newValue } }
@@ -1765,9 +1796,12 @@ final class AppStore: ObservableObject {
     @Published private(set) var removals: [RemovalEntry] = [] {
         didSet {
             historyRevision &+= 1
-            refreshHistoryStatuses()
+            // A removal or restore batch changes this once per item; it refreshes the states once at the end.
+            if !historyBatching { refreshHistoryStatuses() }
         }
     }
+    private var historyBatching = false
+    private var lastHistorySave = ContinuousClock.now
     /// Restore states read off the main thread; each one stats files, so views never compute them while drawing.
     @Published private(set) var historyStatuses: [UUID: RestoreStatus] = [:]
     private var historyStatusTask: Task<Void, Never>?
@@ -1807,6 +1841,8 @@ final class AppStore: ObservableObject {
     }
     @Published private var sortResults: [ApplicationSortMetric: ApplicationSortResults] = [:]
     private var sortTask: Task<Void, Never>?
+    /// The TCC stores and app list the permission ranks were read from; returning to Clero rereads only when they moved.
+    private var permissionsSortSource: (stores: [Int64], apps: [String])?
     private var verificationTasks: [String: Task<Void, Never>] = [:]
     private var needsInventoryFocus = false
     @Published var appsFilter: AppsFilter = .thirdParty {
@@ -1837,14 +1873,9 @@ final class AppStore: ObservableObject {
         showDiskAccessPrompt = true
     }
 
+    /// The setup sheet opens on the main window; settings live in their own window and can stay open.
     func openPermissionSetup() {
-        guard showPreferences else {
-            showDiskAccessPrompt = true
-            return
-        }
-        // One sheet has to finish closing before the window can present the next.
-        showPreferences = false
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in self?.showDiskAccessPrompt = true }
+        showDiskAccessPrompt = true
     }
     @Published var preferencesSection: PreferencesSection = .general
     @Published private(set) var scanAccess = ScanAccessReport()
@@ -1942,11 +1973,13 @@ final class AppStore: ObservableObject {
         syncTrashWatcher()
         // The page title's summary line reads the AI & development scan.
         aiSpace.openReview = { [weak self] removals, note in self?.openAISpaceReview(removals, note: note) }
-        aiSpaceSummary = aiSpace.$entries.map { _ in () }.merge(with: aiSpace.$scanning.map { _ in () })
-            .sink { [weak self] in self?.objectWillChange.send() }
-        // The disk space page's summary line and selection footer read its store as well.
+        // Views that show these stores observe them directly (`WorkspaceHeaderSummary`, the removal sheet).
+        // Forwarding their changes through this store redrew every opened page on each step of their scans.
         diskSpace.openReview = { [weak self] files in self?.openDiskSpaceReview(files) }
-        diskSpaceSummary = diskSpace.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        trashBin.didEmpty = { [weak self] _ in
+            guard let self else { return }
+            self.diskSpace.didEmptyTrash(remaining: self.trashBin.usage?.size ?? 0)
+        }
     }
 
     var selectedRestorable: [RemovalEntry] {
@@ -2041,9 +2074,15 @@ final class AppStore: ObservableObject {
         unwrittenRestorations.removeAll()
     }
 
-    /// The per-item save inside removal and restore loops. Saving reads, checks and rewrites the whole history
-    /// file, so it runs off the main thread; the loop still waits for it before touching the next item.
-    private func persistHistoryInBackground() async throws {
+    /// The save inside removal and restore loops. Saving reads, checks and rewrites the whole history file, so
+    /// it runs off the main thread, and inside a loop (`due` false) at most about once a second or every 25
+    /// records rather than per item: a batch of hundreds of files no longer rewrites the file hundreds of times.
+    /// The loop still waits for each save, and one more always follows the loop.
+    private func persistHistoryInBackground(onlyWhenDue: Bool = false) async throws {
+        let unsaved = unwrittenRemovals.count + unwrittenRestorations.count
+        guard unsaved > 0 else { return }
+        if onlyWhenDue && unsaved < 25 && ContinuousClock.now - lastHistorySave < .seconds(1) { return }
+        lastHistorySave = .now
         let adding = unwrittenRemovals
         let restoring = unwrittenRestorations
         let history = self.history
@@ -2401,6 +2440,8 @@ final class AppStore: ObservableObject {
 
     func refreshPermissionsSort(afterChange: Bool = false) {
         guard sort.metric == .permissions, afterChange || sortTask == nil else { return }
+        if !afterChange, sortResults[.permissions] != nil, let source = permissionsSortSource,
+           source.stores == ApplicationPermissions.storeStamp(), source.apps == applicationRows.map(\.id) { return }
         updateSortResults()
     }
 
@@ -2414,6 +2455,8 @@ final class AppStore: ObservableObject {
         }
         let inventory = applicationRows
         guard !inventory.isEmpty else { return }
+        // Stamped before reading, so a grant written during the read still counts as a change next time.
+        let source = metric == .permissions ? (stores: ApplicationPermissions.storeStamp(), apps: inventory.map(\.id)) : nil
         sortTask = Task { [weak self] in
             let worker = Task.detached(priority: .userInitiated) {
                 ApplicationSortResults.readPermissions(inventory)
@@ -2426,6 +2469,7 @@ final class AppStore: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             self.sortTask = nil
             self.sortResults[metric] = results
+            if let source { self.permissionsSortSource = source }
             self.finishInventoryFocus()
         }
     }
@@ -2438,6 +2482,15 @@ final class AppStore: ObservableObject {
 
     /// Verification ranks arrive one app at a time; publishing each one re-sorted and redrew the whole list.
     private var verifiedRanks: [String: Int] = [:]
+    /// Verifying hashes every file of a bundle. Results outlive a rescan for bundles that did not change, so a
+    /// scan or removal no longer reads every app in /Applications again.
+    private struct VerificationKey: Hashable {
+        let identity: FileIdentity
+        let revision: AppBundleRevision
+        let size: Int64
+        init(_ app: AppRecord) { identity = app.identity; revision = app.bundleRevision; size = app.size }
+    }
+    private var verificationCache: [String: (key: VerificationKey, rank: Int)] = [:]
     private var verificationPublish: Task<Void, Never>?
 
     private func scheduleVerificationPublish() {
@@ -2473,7 +2526,9 @@ final class AppStore: ObservableObject {
                 let rank = await Task.detached(priority: .userInitiated) {
                     ApplicationSortResults.verificationRank(at: url)
                 }.value
-                guard !Task.isCancelled, let self else { return }
+                guard let self else { return }
+                self.verificationCache[id] = (VerificationKey(app), rank)
+                guard !Task.isCancelled else { return }
                 self.verificationTasks.removeValue(forKey: id)
                 self.verifiedRanks[id] = rank
                 self.requestVisibleVerification()
@@ -2489,6 +2544,12 @@ final class AppStore: ObservableObject {
         verificationPublish = nil
         verifiedRanks.removeAll()
         sortResults.removeAll()
+        var known: [String: Int] = [:]
+        for app in applicationRows {
+            if let cached = verificationCache[app.id], cached.key == VerificationKey(app) { known[app.id] = cached.rank }
+        }
+        verificationCache = verificationCache.filter { known[$0.key] != nil }
+        if !known.isEmpty { sortResults[.verification] = ApplicationSortResults(ranks: known) }
         if selectedApp == nil, let previousFocus {
             let candidates = applicationRows.filter(matchesAppView)
             for installation in previousFocus.installations {
@@ -2970,8 +3031,9 @@ final class AppStore: ObservableObject {
         return items
     }
 
+    // Settings are a window of their own, not a sheet, so they no longer hold the main window's work up.
     private var canOpenAppReview: Bool {
-        !openingReview && !showRemove && !showPreferences && !showAbout &&
+        !openingReview && !showRemove && !showAbout &&
             permissionsApp == nil && infoApp == nil && startupRequest == nil
     }
 
@@ -3329,14 +3391,33 @@ final class AppStore: ObservableObject {
         let allowed = items.filter { mayRemove($0.path, remainsSource: $0.remainsSource) }
         let changed = Set(Set(allowed.flatMap(\.applications)).filter { !$0.matches() })
         let current = allowed.filter { !$0.applications.contains(where: changed.contains) }
-        let paths = current.filter { $0.dockItem == nil }
+        var paths = current.filter { $0.dockItem == nil }
+        // A file rewritten since the scan, as preferences are on every save, has a new identity at the same path.
+        // It is identified again here, so the review lists what is there now and confirming removes exactly that;
+        // one that is gone is left out. Applications keep their own check above.
+        var rewritten = false
+        var vanished = false
+        paths = paths.compactMap { item in
+            guard let target = item.scannedTarget, !target.isCurrent, item.applications.isEmpty else { return item }
+            let fresh = target.identity.isSymbolicLink ? RemovalTarget(symbolicLinkAt: item.path) : RemovalTarget(item.path)
+            guard let fresh, fresh.identity.isDirectory == target.identity.isDirectory,
+                  fresh.identity.isSymbolicLink == target.identity.isSymbolicLink else {
+                vanished = true
+                return nil
+            }
+            rewritten = true
+            var refreshed = item
+            refreshed.scannedTarget = fresh
+            return refreshed
+        }
         let staleAliases = Set(paths.filter { $0.finderAlias?.matches() == false }.map(\.path))
         let files = preservingSharedApplicationFiles(in: paths.filter {
             !staleAliases.contains($0.path) && $0.scannedTarget?.isCurrent == true && seen.insert($0.path).inserted
         })
         if !staleAliases.isEmpty { reviewMessage = "部分别名已变化，请重新扫描后选择。" }
-        if paths.contains(where: { $0.scannedTarget?.isCurrent != true }) {
-            reviewMessage = "部分文件的位置已变化，请重新扫描后选择。"
+        if rewritten { reviewMessage = "部分文件在扫描后被改写过，清单按它们现在的状态列出。" }
+        if vanished || paths.contains(where: { $0.scannedTarget?.isCurrent != true }) {
+            reviewMessage = "部分文件已不在原位置，已从清单中略过。重新扫描可更新列表。"
         }
         if current.count != allowed.count { reviewMessage = "部分应用的标识或版本已变化，请重新扫描后选择。" }
         let dockItems = current.compactMap { item -> (DockItem, [AppInstallation])? in
@@ -3428,6 +3509,16 @@ final class AppStore: ObservableObject {
     }
 
     func stopRemoval() { removalProgress?.stopRequested = true }
+
+    /// Moving a few files to the Trash takes milliseconds, and the progress scene would only flash. The items of a
+    /// batch are spread over the scene's minimum time, so the bar fills steadily and the scene can be followed;
+    /// a batch slower than that is not held up. Step `n` of `count` starts no earlier than `n / count` of the way.
+    private func paceRemoval(step: Int, of count: Int) async {
+        guard step > 0, count > 0, let progress = removalProgress, !progress.stopRequested else { return }
+        let due = progress.started + RemovalScene.minimumDuration * (Double(step) / Double(count))
+        let now = ContinuousClock.now
+        if due > now { try? await Task.sleep(for: now.duration(to: due)) }
+    }
 
     func retryRemoval() {
         guard showRemove, !lastRemoved.isEmpty, canRetryRemoval, removalProgress == nil else { return }
@@ -3805,7 +3896,10 @@ final class AppStore: ObservableObject {
         var retryable = Set<URL>()
         let registrationRetries = Set(batch.legacySafari?.ready.map(\.archive.url) ?? [])
         var failures = removalFailures.filter { !pending.contains($0.url) && !registrationRetries.contains($0.url) }
-        for url in locks + bundles + otherFiles {
+        let queue = locks + bundles + otherFiles
+        historyBatching = true
+        for (step, url) in queue.enumerated() {
+            await paceRemoval(step: step, of: queue.count)
             if removalProgress?.stopRequested == true { break }
             let item = previewItems[url]
             let itemCount = item?.itemCount ?? 1
@@ -3854,12 +3948,18 @@ final class AppStore: ObservableObject {
                 if canRetry { retryable.insert(url) }
                 continue
             }
-            do { try await persistHistoryInBackground() }
+            do { try await persistHistoryInBackground(onlyWhenDue: true) }
             catch {
                 batch.historyWriteError = "移除记录写入失败。\(error.localizedDescription)"
                 break
             }
         }
+        if batch.historyWriteError == nil {
+            do { try await persistHistoryInBackground() }
+            catch { batch.historyWriteError = "移除记录写入失败。\(error.localizedDescription)" }
+        }
+        historyBatching = false
+        refreshHistoryStatuses()
         let notAttempted = removalPreview.filter { !attempted.contains($0) }
         batch.stopped = removalProgress?.stopRequested == true && (!notAttempted.isEmpty || dockDeferred)
         let pendingMessage = batch.historyWriteError == nil ? "停止时尚未处理。" : "请保存移除记录后继续。"
@@ -3921,7 +4021,9 @@ final class AppStore: ObservableObject {
         }
         removalTargets = removalTargets.filter { retryable.contains($0.key) }
         previewItems = previewItems.filter { retryable.contains($0.key) }
+        await paceRemoval(step: 1, of: 1)
         removalProgress = nil
+        trashBin.refresh()
         settleClosedRemovalSheet()
         offerDeferredTrashReviews()
         if !batch.stopped && failures.isEmpty && batch.notices.isEmpty && batch.historyWriteError == nil
@@ -3949,7 +4051,9 @@ final class AppStore: ObservableObject {
         var restored = Set<UUID>()
         let dock = self.dock
         let history = self.history
-        for entry in ordered {
+        historyBatching = true
+        for (step, entry) in ordered.enumerated() {
+            await paceRemoval(step: step, of: ordered.count)
             if removalProgress?.stopRequested == true { break }
             let destination = entry.original?.url ?? entry.dockRemoval?.item.url
             removalProgress?.currentPath = destination?.path
@@ -3976,12 +4080,18 @@ final class AppStore: ObservableObject {
             batch.recovered += 1
             restoredDock = restoredDock || entry.dockRemoval != nil
             selectedHistory.remove(entry.id)
-            do { try await persistHistoryInBackground() }
+            do { try await persistHistoryInBackground(onlyWhenDue: true) }
             catch {
                 batch.historyWriteError = "恢复记录写入失败。\(error.localizedDescription)"
                 break
             }
         }
+        if batch.historyWriteError == nil {
+            do { try await persistHistoryInBackground() }
+            catch { batch.historyWriteError = "恢复记录写入失败。\(error.localizedDescription)" }
+        }
+        historyBatching = false
+        refreshHistoryStatuses()
         let pending = requested.filter { !restored.contains($0.id) }
         if !failures.isEmpty, unwrittenRemovals.isEmpty, unwrittenRestorations.isEmpty,
            let latest = try? history.load() {
@@ -3994,7 +4104,9 @@ final class AppStore: ObservableObject {
         removalFailures = failures
         lastRemoved = batch.summary
         lastRemovalSucceeded = !batch.stopped && failures.isEmpty && pending.isEmpty && batch.historyWriteError == nil
+        await paceRemoval(step: 1, of: 1)
         removalProgress = nil
+        trashBin.refresh()
         settleClosedRemovalSheet()
         offerDeferredTrashReviews()
         if !restored.isEmpty { installationsNeedScan = true }
@@ -4149,15 +4261,19 @@ final class AppStore: ObservableObject {
         Task {
             defer { defaultApplicationChanging = false; scanAfterSettings() }
             var failure: String?
+            var declined = false
             do {
                 try await NSWorkspace.shared.setDefaultApplication(at: location, toOpen: record.type)
             } catch {
-                failure = error.localizedDescription
+                // macOS asks before it changes the default browser; declining that prompt is not a failure.
+                declined = Self.isDeclinedDefaultChange(error, type: record.type)
+                if !declined { failure = error.localizedDescription }
+                else { NSLog("Clero: default app change declined (%@ %ld)", (error as NSError).domain, (error as NSError).code) }
             }
             var actual = DefaultApplicationInventory.currentApplication(for: record.type)
             let clock = ContinuousClock()
             let deadline = clock.now + .seconds(2)
-            while failure == nil, actual?.associationID != selected.associationID, clock.now < deadline {
+            while failure == nil, !declined, actual?.associationID != selected.associationID, clock.now < deadline {
                 do { try await Task.sleep(for: .milliseconds(150)) }
                 catch { break }
                 actual = DefaultApplicationInventory.currentApplication(for: record.type)
@@ -4167,10 +4283,27 @@ final class AppStore: ObservableObject {
             }
             if let failure {
                 defaultApplicationError = failure
-            } else if actual?.associationID != selected.associationID {
+            } else if !declined, actual?.associationID != selected.associationID {
                 defaultApplicationError = "macOS 当前仍使用“\(actual?.name ?? "未设置")”打开此类型。"
             }
         }
+    }
+
+    /// Whether the user cancelled macOS's own confirmation. Cancelling reports userCanceledErr somewhere in the
+    /// error chain on some releases; on others only a bare "couldn't open the file" for web content types, whose
+    /// change always goes through that prompt (it changes the default browser).
+    nonisolated static func isDeclinedDefaultChange(_ error: Error, type: UTType) -> Bool {
+        var current: NSError? = error as NSError
+        while let error = current {
+            if error.domain == NSCocoaErrorDomain && error.code == NSUserCancelledError { return true }
+            if error.code == Int(userCanceledErr) { return true }
+            current = error.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        let error = error as NSError
+        let bare = error.domain == NSCocoaErrorDomain && error.code == NSFileReadUnknownError
+            && error.userInfo[NSUnderlyingErrorKey] == nil
+        let promptedTypes: [UTType] = [.html, .webArchive, .url] + [UTType("public.xhtml")].compactMap { $0 }
+        return bare && promptedTypes.contains { type.conforms(to: $0) }
     }
 
     func reveal(_ app: AppRecord) { NSWorkspace.shared.activateFileViewerSelecting([app.path]) }
@@ -4206,11 +4339,8 @@ struct RootView: View {
         .tint(Theme.accent)
         .overlay { AppReviewOverlay(presentation: store.reviewPresentation) }
         .sheet(isPresented: $store.showRemove, onDismiss: store.endRemovalSheet) {
-            RemoveSheet().environmentObject(store).tint(Theme.accent).noFocusRing().buttonStyle(WorkspaceButtonStyle())
+            RemoveSheet(trashBin: store.trashBin).environmentObject(store).tint(Theme.accent).noFocusRing().buttonStyle(WorkspaceButtonStyle())
                 .interactiveDismissDisabled(store.removalProgress != nil)
-        }
-        .sheet(isPresented: $store.showPreferences, onDismiss: store.scanAfterSettings) {
-            PreferencesView().environmentObject(store).tint(Theme.accent).noFocusRing().buttonStyle(WorkspaceButtonStyle())
         }
         .sheet(isPresented: $store.showDiskAccessPrompt) {
             PermissionSetupSheet().environmentObject(store).tint(Theme.accent).noFocusRing()
@@ -4376,10 +4506,7 @@ struct WorkspaceHeader: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(navigation.tab.rawValue).font(Theme.pageTitle).tracking(-0.3)
                     .accessibilityAddTraits(.isHeader)
-                Text(store.headerSummary(for: navigation.tab))
-                    .font(.system(size: 12)).foregroundStyle(Theme.inkTertiary)
-                    .lineLimit(1).contentTransition(.numericText())
-                    .animation(.easeOut(duration: 0.2), value: store.headerSummary(for: navigation.tab))
+                WorkspaceHeaderSummary(tab: navigation.tab, aiSpace: store.aiSpace, diskSpace: store.diskSpace)
             }
             Spacer(minLength: 12)
             if navigation.tab != .maintenance {
@@ -4405,6 +4532,24 @@ struct WorkspaceHeader: View {
         case .diskSpace: return "搜索大文件"
         default: return "搜索\(navigation.tab.rawValue)"
         }
+    }
+}
+
+/// The line under the page title. It observes the AI & development and disk space stores itself, so their
+/// scans redraw this line and not every page that observes the app store.
+private struct WorkspaceHeaderSummary: View {
+    @EnvironmentObject private var store: AppStore
+    let tab: Tab
+    @ObservedObject var aiSpace: AISpaceStore
+    @ObservedObject var diskSpace: DiskSpaceStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let summary = store.headerSummary(for: tab)
+        Text(summary)
+            .font(.system(size: 12)).foregroundStyle(Theme.inkTertiary)
+            .lineLimit(1).contentTransition(.numericText())
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: summary)
     }
 }
 
@@ -4512,7 +4657,7 @@ struct AppRow: View {
             if store.expertMode {
                 CheckBox(state: checked ? .all : .none, label: "选择卸载 \(app.name)", enabled: store.canRemove(app)) { store.toggle(app) }
             }
-            Image(nsImage: WorkspaceIcons.file(app.path)).resizable().frame(width: 32, height: 32)
+            Image(nsImage: WorkspaceIcons.thumbnail(app.path, side: 32)).frame(width: 32, height: 32)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(app.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
@@ -4575,7 +4720,7 @@ struct AppsPane: View {
                 if store.scanning && store.applications.isEmpty {
                     VStack(spacing: 14) {
                         ProgressView().controlSize(.large)
-                        Text(store.scanText).foregroundStyle(.secondary)
+                        Text(store.scanText).foregroundStyle(Theme.inkTertiary)
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if store.appsFilter == .incompatible && apps.isEmpty && store.search.isEmpty {
                     EmptyState(symbol: "checkmark.seal", title: "没有不兼容的应用程序") {
@@ -4606,7 +4751,7 @@ struct AppsPane: View {
                         ProgressView(loading).controlSize(.small).padding(8)
                     }
                     if let notice = store.sortPermissionNotice {
-                        Text(notice).font(.caption).foregroundStyle(.secondary).padding(8)
+                        Text(notice).font(Theme.meta).foregroundStyle(Theme.inkTertiary).padding(8)
                     }
                     InventoryScroll(selection: store.focusedAppID) {
                         List(selection: $store.focusedAppID) {
@@ -4874,10 +5019,10 @@ struct AppDetail: View {
                 if store.associatedPending {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("正在查找关联文件…").foregroundStyle(.secondary)
+                        Text("正在查找关联文件…").foregroundStyle(Theme.inkTertiary)
                     }
                 } else if dependencies.isEmpty {
-                    Text("未找到关联文件").foregroundStyle(.secondary)
+                    Text("未找到关联文件").foregroundStyle(Theme.inkTertiary)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -4966,16 +5111,145 @@ struct AppDetail: View {
     }
 }
 
+/// One record of the removal history. It takes plain values, so checking one record or any other change on the
+/// page redraws only the rows it touches, and it touches no file while it is drawn: what the record's files are
+/// doing is already in `status`, and the context menu looks at the disk only when one of its items is chosen.
+private struct HistoryEntryRow: View, Equatable {
+    let entry: RemovalEntry
+    let status: RestoreStatus?
+    let selectable: Bool
+    let needsParent: Bool
+    let checked: Bool
+    let setChecked: (Bool) -> Void
+    let revealRestored: () -> Void
+
+    private enum BadgeTone { case accent, success, caution, neutral }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.entry.id == rhs.entry.id && lhs.entry.restored == rhs.entry.restored && lhs.status == rhs.status
+            && lhs.selectable == rhs.selectable && lhs.needsParent == rhs.needsParent && lhs.checked == rhs.checked
+    }
+
+    var body: some View {
+        let badge = badge
+        HStack(spacing: 10) {
+            CheckBox(isOn: Binding(get: { checked }, set: setChecked), label: "选择 " + entry.name, enabled: selectable)
+                .opacity(selectable ? 1 : 0).accessibilityHidden(!selectable)
+            icon
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.name).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                Text((entry.displayPath as NSString).abbreviatingWithTildeInPath)
+                    .font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            .layoutPriority(1)
+            Spacer(minLength: 8)
+            if entry.dockRemoval == nil {
+                Text(humanSize(entry.size)).font(.system(size: 11.5, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(Theme.inkSecondary).fixedSize()
+            }
+            Text(badge.text).font(.system(size: 11, weight: .medium)).lineLimit(1).fixedSize()
+                .foregroundStyle(ink(badge.tone))
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(wash(badge.tone), in: Capsule())
+        }
+        .padding(.vertical, 5)
+        .contentShape(Rectangle())
+        .onTapGesture { if selectable { setChecked(!checked) } }
+        // The whole row toggles the check; say so to VoiceOver and let it toggle too.
+        .accessibilityAddTraits(selectable ? .isButton : [])
+        .accessibilityAction { if selectable { setChecked(!checked) } }
+        .help(entry.searchPath)
+        .contextMenu {
+            if selectable {
+                Button(checked ? "取消选择" : "选择") { setChecked(!checked) }
+                Divider()
+            }
+            if status == .restored, entry.original != nil {
+                Button("在访达中显示已恢复的文件", action: revealRestored)
+            } else if status == .ready, let item = entry.trashed {
+                Button("在访达中显示") { reveal(item) }
+            } else if let held = entry.crossVolumeRestore?.heldFile(for: entry.trashed) {
+                Button("在访达中显示保留的废纸篓文件") { reveal(held) }
+            } else if let staged = entry.crossVolumeRestore?.stagedFile(for: entry.original) {
+                Button("在访达中显示恢复暂存文件") { reveal(staged) }
+            }
+        }
+    }
+
+    /// The file is checked when the item is chosen, not while the menu is built for every row.
+    private func reveal(_ target: RemovalTarget) {
+        if target.isCurrent { NSWorkspace.shared.activateFileViewerSelecting([target.url]) } else { NSSound.beep() }
+    }
+
+    @ViewBuilder private var icon: some View {
+        if entry.dockRemoval != nil {
+            InspectorGlyph(symbol: "dock.rectangle", size: 28)
+        } else {
+            Image(nsImage: Self.icon(for: entry, status: status)).resizable().frame(width: 28, height: 28)
+                .opacity(status == .ready || status == .restored ? 1 : 0.55)
+                .accessibilityHidden(true)
+        }
+    }
+
+    @MainActor private static var typeIcons: [String: NSImage] = [:]
+
+    /// The file's own icon while it is in the Trash, otherwise the icon of its type, made once per type.
+    @MainActor private static func icon(for entry: RemovalEntry, status: RestoreStatus?) -> NSImage {
+        if status == .ready, let trashed = entry.trashed { return WorkspaceIcons.thumbnail(trashed.url, side: 28) }
+        let key: String
+        if let original = entry.original {
+            key = original.url.pathExtension.isEmpty ? (original.identity.isDirectory ? "/folder" : "/data")
+                : original.url.pathExtension.lowercased()
+        } else {
+            key = "/data"
+        }
+        if let cached = typeIcons[key] { return cached }
+        let type: UTType = key == "/folder" ? .folder : key == "/data" ? .data : UTType(filenameExtension: key) ?? .data
+        let image = NSWorkspace.shared.icon(for: type)
+        typeIcons[key] = image
+        return image
+    }
+
+    private var badge: (text: String, tone: BadgeTone) {
+        if needsParent { return ("需先恢复父文件夹", .caution) }
+        guard let status else { return ("检查中…", .neutral) }
+        switch status {
+        case .ready, .dockRemoved: return (status.rawValue, .accent)
+        case .restored: return (status.rawValue, .success)
+        case .permanentlyRemoved, .dockPresent: return (status.rawValue, .neutral)
+        default: return (status.rawValue, .caution)
+        }
+    }
+
+    private func ink(_ tone: BadgeTone) -> Color {
+        switch tone {
+        case .accent: return Theme.accentSoftText
+        case .success: return Theme.success
+        case .caution: return Theme.cautionText
+        case .neutral: return Theme.inkTertiary
+        }
+    }
+
+    private func wash(_ tone: BadgeTone) -> Color {
+        switch tone {
+        case .accent: return Theme.accentSoft
+        case .success: return Theme.successSoft
+        case .caution: return Theme.cautionSoft
+        case .neutral: return Theme.inset
+        }
+    }
+}
+
 struct HistoryPane: View {
     private enum Scope: Hashable {
         case all
         case session(UUID)
     }
 
-    private enum BadgeTone { case accent, success, caution, neutral }
-
     @State private var scope: Scope? = .all
     @EnvironmentObject var store: AppStore
+    @Environment(\.isEnabled) private var isActive
     @State private var day: Date?
     @State private var clearDay: Date?
     @State private var confirmsClear = false
@@ -5001,6 +5275,8 @@ struct HistoryPane: View {
     private let timeFormat = Date.FormatStyle(date: .omitted, time: .standard).locale(Locale(identifier: "zh-Hans"))
 
     var body: some View {
+        // Filtered once per drawing: the groups and the "all records" total both read it.
+        let matching = self.matching
         let groups = Dictionary(grouping: matching, by: \.session)
         let sessions = groups.values.sorted { $0[0].date > $1[0].date }
         let displayed = sessions.filter { scope == .all || scope == .session($0[0].session) }
@@ -5036,7 +5312,8 @@ struct HistoryPane: View {
                         .listStyle(.inset).scrollContentBackground(.hidden)
                     }
                 } else {
-                    Spacer()
+                    EmptyState(symbol: "clock.arrow.circlepath",
+                               title: store.removals.isEmpty ? "还没有移除记录" : "没有匹配的移除批次")
                 }
             }
         } inspector: {
@@ -5055,9 +5332,11 @@ struct HistoryPane: View {
             if let day, !newDates.contains(day) { self.day = nil }
         }
         // The Trash and permissions change outside Clero, so recheck whenever the page or the app comes back.
+        // The page stays mounted (disabled) behind other pages, so it only rechecks while it is in front.
         .onAppear { store.refreshHistoryStatuses() }
+        .onChange(of: isActive) { active in if active { store.refreshHistoryStatuses() } }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            store.refreshHistoryStatuses()
+            if isActive { store.refreshHistoryStatuses() }
         }
         .alert(clearDay == nil ? "清除所有历史记录" : "清除此日期的历史记录", isPresented: $confirmsClear) {
             Button("取消", role: .cancel) { }
@@ -5245,107 +5524,19 @@ struct HistoryPane: View {
     }
 
     private func historyEntry(_ entry: RemovalEntry, status: RestoreStatus?, selectable: Bool, needsParent: Bool) -> some View {
-        let checked = Binding(get: { store.selectedHistory.contains(entry.id) }, set: { on in
+        let checked = store.selectedHistory.contains(entry.id)
+        return HistoryEntryRow(entry: entry, status: status, selectable: selectable, needsParent: needsParent,
+                               checked: checked) { [store] on in
             if on { store.selectedHistory.insert(entry.id) } else { store.selectedHistory.remove(entry.id) }
-        })
-        let badge = badge(for: status, needsParent: needsParent)
-        return HStack(spacing: 10) {
-            CheckBox(isOn: checked, label: "选择 " + entry.name, enabled: selectable)
-                .opacity(selectable ? 1 : 0).accessibilityHidden(!selectable)
-            entryIcon(entry, status: status)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(entry.name).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                Text((entry.displayPath as NSString).abbreviatingWithTildeInPath)
-                    .font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
-                    .lineLimit(1).truncationMode(.middle)
-            }
-            .layoutPriority(1)
-            Spacer(minLength: 8)
-            if entry.dockRemoval == nil {
-                Text(humanSize(entry.size)).font(.system(size: 11.5, weight: .medium)).monospacedDigit()
-                    .foregroundStyle(Theme.inkSecondary).fixedSize()
-            }
-            Text(badge.text).font(.system(size: 11, weight: .medium)).lineLimit(1).fixedSize()
-                .foregroundStyle(badgeInk(badge.tone))
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(badgeWash(badge.tone), in: Capsule())
+        } revealRestored: {
+            revealRestored(entry)
         }
-        .padding(.vertical, 5)
-        .contentShape(Rectangle())
-        .onTapGesture { if selectable { checked.wrappedValue.toggle() } }
-        .help(entry.searchPath)
+        .equatable()
         .listRowBackground(
             RoundedRectangle(cornerRadius: Theme.radius)
-                .fill(checked.wrappedValue && selectable ? Theme.accentSoft.opacity(0.6) : Color.clear)
+                .fill(checked && selectable ? Theme.accentSoft.opacity(0.6) : Color.clear)
                 .padding(.horizontal, 7)
         )
-        .contextMenu {
-            if selectable {
-                Button(checked.wrappedValue ? "取消选择" : "选择") { checked.wrappedValue.toggle() }
-                Divider()
-            }
-            if status == .restored, entry.original != nil {
-                Button("在访达中显示已恢复的文件") { revealRestored(entry) }
-            } else if let item = entry.trashed, item.isCurrent {
-                Button("在访达中显示") { if item.isCurrent { NSWorkspace.shared.activateFileViewerSelecting([item.url]) } }
-            } else if let held = entry.crossVolumeRestore?.heldFile(for: entry.trashed), held.isCurrent {
-                Button("在访达中显示保留的废纸篓文件") {
-                    if held.isCurrent { NSWorkspace.shared.activateFileViewerSelecting([held.url]) }
-                }
-            } else if let staged = entry.crossVolumeRestore?.stagedFile(for: entry.original), staged.isCurrent {
-                Button("在访达中显示恢复暂存文件") {
-                    if staged.isCurrent { NSWorkspace.shared.activateFileViewerSelecting([staged.url]) }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private func entryIcon(_ entry: RemovalEntry, status: RestoreStatus?) -> some View {
-        if entry.dockRemoval != nil {
-            InspectorGlyph(symbol: "dock.rectangle", size: 28)
-        } else {
-            Image(nsImage: fileIcon(entry, status: status)).resizable().frame(width: 28, height: 28)
-                .opacity(status == .ready || status == .restored ? 1 : 0.55)
-                .accessibilityHidden(true)
-        }
-    }
-
-    private func fileIcon(_ entry: RemovalEntry, status: RestoreStatus?) -> NSImage {
-        if status == .ready, let trashed = entry.trashed { return WorkspaceIcons.file(trashed.url) }
-        guard let original = entry.original else { return NSWorkspace.shared.icon(for: .data) }
-        if original.url.pathExtension.isEmpty {
-            return NSWorkspace.shared.icon(for: original.identity.isDirectory ? .folder : .data)
-        }
-        return NSWorkspace.shared.icon(for: UTType(filenameExtension: original.url.pathExtension) ?? .data)
-    }
-
-    private func badge(for status: RestoreStatus?, needsParent: Bool) -> (text: String, tone: BadgeTone) {
-        if needsParent { return ("需先恢复父文件夹", .caution) }
-        guard let status else { return ("检查中…", .neutral) }
-        switch status {
-        case .ready, .dockRemoved: return (status.rawValue, .accent)
-        case .restored: return (status.rawValue, .success)
-        case .permanentlyRemoved, .dockPresent: return (status.rawValue, .neutral)
-        default: return (status.rawValue, .caution)
-        }
-    }
-
-    private func badgeInk(_ tone: BadgeTone) -> Color {
-        switch tone {
-        case .accent: return Theme.accentSoftText
-        case .success: return Theme.success
-        case .caution: return Theme.cautionText
-        case .neutral: return Theme.inkTertiary
-        }
-    }
-
-    private func badgeWash(_ tone: BadgeTone) -> Color {
-        switch tone {
-        case .accent: return Theme.accentSoft
-        case .success: return Theme.successSoft
-        case .caution: return Theme.cautionSoft
-        case .neutral: return Theme.inset
-        }
     }
 
     @ViewBuilder
@@ -5468,7 +5659,7 @@ struct AboutView: View {
             Text("Clero").font(.system(size: 24, weight: .semibold)).padding(.top, 6)
             Text("macOS 应用与关联文件管理").foregroundStyle(Theme.inkSecondary)
             if !Self.version.isEmpty {
-                Text("版本 \(Self.version)").font(.caption).foregroundStyle(Theme.inkTertiary).padding(.top, 2)
+                Text("版本 \(Self.version)").font(Theme.meta).foregroundStyle(Theme.inkTertiary).padding(.top, 2)
             }
             Button("关闭") { store.showAbout = false }
                 .buttonStyle(WorkspaceButtonStyle(prominent: true))
@@ -5484,28 +5675,48 @@ struct AppInfoView: View {
     let app: AppRecord
     @State private var inspection: ApplicationInspection?
     @State private var embeddedSystemExtensions: [SystemExtensionInventory.Entry] = []
+    @State private var page = Page.overview
+
+    private enum Page: Hashable { case overview, permissions }
 
     private let dateFormat = Date.FormatStyle(date: .numeric, time: .shortened).locale(Locale(identifier: "zh-Hans"))
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            InspectorHeading(title: app.name, subtitle: app.bundleID) {
-                Image(nsImage: WorkspaceIcons.file(app.path))
-                    .resizable().frame(width: 56, height: 56).accessibilityHidden(true)
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 16) {
+                InspectorHeading(title: app.name, subtitle: app.bundleID) {
+                    Image(nsImage: WorkspaceIcons.file(app.path))
+                        .resizable().frame(width: 56, height: 56).accessibilityHidden(true)
+                }
+                HStack(spacing: 10) {
+                    WorkspaceSegmented(selection: $page, options: [(.overview, "概览"), (.permissions, "应用权限")],
+                                       label: "应用信息")
+                    Spacer(minLength: 8)
+                    verificationBadge
+                }
             }
-            TabView {
-                generalInformation.tabItem { Text("通用") }
-                ApplicationPermissionsPane(app: app).padding(12).tabItem { Text("应用权限") }
+            .padding(.horizontal, Theme.inspectorPadding).padding(.top, Theme.inspectorPadding).padding(.bottom, 14)
+            WorkspaceRule()
+            Group {
+                switch page {
+                case .overview:
+                    ScrollView { overview.padding(.horizontal, Theme.inspectorPadding).padding(.vertical, 18) }
+                case .permissions:
+                    ApplicationPermissionsPane(app: app)
+                        .padding(.horizontal, Theme.inspectorPadding).padding(.vertical, 16)
+                }
             }
-            HStack {
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Theme.canvas)
+            SheetFooter {
                 Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([app.path]) }
+                    .buttonStyle(WorkspaceButtonStyle())
                 Spacer()
                 Button("完成") { dismiss() }
                     .buttonStyle(WorkspaceButtonStyle(prominent: true)).keyboardShortcut(.defaultAction)
             }
         }
-        .padding(Theme.inspectorPadding)
-        .frame(width: 640, height: 550)
+        .frame(width: 640, height: 560)
         .background(Theme.canvas)
         .foregroundStyle(Theme.inkPrimary)
         .task(id: app.id) {
@@ -5524,54 +5735,147 @@ struct AppInfoView: View {
         }
     }
 
-    private var generalInformation: some View {
+    // MARK: Signing
+
+    /// Whether the app can be trusted, at a glance: the one thing in this sheet worth colour.
+    private var verificationBadge: some View {
+        let verification = inspection?.verification
+        let (symbol, ink, fill): (String, Color, Color) = {
+            switch verification {
+            case .system?, .appStore?, .notarized?: return ("checkmark.seal.fill", Theme.success, Theme.successSoft)
+            case .adHoc?, .unsigned?: return ("exclamationmark.triangle.fill", Theme.cautionText, Theme.cautionSoft)
+            case .invalid?: return ("xmark.seal.fill", Theme.destructiveText, Theme.destructiveSoft)
+            case .signed?, .unavailable?, nil: return ("seal", Theme.inkSecondary, Theme.inset)
+            }
+        }()
+        return HStack(spacing: 5) {
+            if verification == nil {
+                ProgressView().controlSize(.mini)
+            } else {
+                Image(systemName: symbol).font(.system(size: 11, weight: .semibold)).accessibilityHidden(true)
+            }
+            Text(verification?.title ?? "正在验证签名…").font(.system(size: 12, weight: .medium)).lineLimit(1)
+        }
+        .foregroundStyle(ink)
+        .padding(.horizontal, 9).padding(.vertical, 4)
+        .background(fill, in: Capsule())
+        .fixedSize()
+        .help(inspection?.developer.map { "开发人员：\($0)" } ?? "代码签名与公证状态")
+        .animation(.easeOut(duration: 0.2), value: verification?.title)
+    }
+
+    // MARK: Overview
+
+    private var overview: some View {
         let dates = try? app.path.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
-        return Form {
-            Section("通用") {
-                LabeledContent("版本", value: app.version.isEmpty ? "—" : app.version)
-                if let build = Bundle(url: app.path)?.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-                   !build.isEmpty, build != app.version {
-                    LabeledContent("构建版本", value: build)
-                }
-                LabeledContent("应用本体", value: humanSize(app.size))
-                LabeledContent("应用与关联文件", value: humanSize(app.totalSize))
-                LabeledContent("创建日期", value: dates?.creationDate?.formatted(dateFormat) ?? "—")
-                LabeledContent("修改日期", value: dates?.contentModificationDate?.formatted(dateFormat) ?? "—")
-                LabeledContent("上次打开日期", value: app.lastOpened?.formatted(dateFormat) ?? "—")
+        let build = (Bundle(url: app.path)?.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
+            .flatMap { $0.isEmpty || $0 == app.version ? nil : $0 }
+        return VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .top, spacing: 0) {
+                fact("版本", app.version.isEmpty ? "—" : app.version, note: build.map { "构建 \($0)" })
+                fact("应用本体", humanSize(app.size))
+                fact("连同关联文件", humanSize(app.totalSize))
             }
-            Section("应用验证") {
-                LabeledContent("状态", value: inspection?.verification.title ?? "正在验证…")
+            InspectorSection(title: "时间") {
+                InfoRow(label: "创建", value: dates?.creationDate?.formatted(dateFormat) ?? "—")
+                InfoRow(label: "修改", value: dates?.contentModificationDate?.formatted(dateFormat) ?? "—")
+                InfoRow(label: "上次打开", value: app.lastOpened?.formatted(dateFormat) ?? "—")
+            }
+            InspectorSection(title: "签名") {
                 if let inspection {
-                    if let developer = inspection.developer { LabeledContent("开发人员", value: developer) }
-                    if let team = inspection.team { LabeledContent("团队 ID", value: team) }
-                    if let id = inspection.signingIdentifier, id != app.bundleID {
-                        LabeledContent("签名标识符", value: id)
-                    }
+                    InfoRow(label: "状态", value: inspection.verification.title)
+                    if let developer = inspection.developer { InfoRow(label: "开发人员", value: developer) }
+                    if let team = inspection.team { InfoRow(label: "团队 ID", value: team) }
+                    if let id = inspection.signingIdentifier, id != app.bundleID { InfoRow(label: "签名标识符", value: id) }
                     if let error = inspection.error, !error.isEmpty {
-                        Text(error).foregroundStyle(.secondary).textSelection(.enabled)
+                        Text(error).font(.system(size: 12)).foregroundStyle(Theme.cautionText)
+                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     }
+                } else {
+                    Skeleton(width: 180, height: 8).frame(height: 17)
                 }
             }
-            Section("安装位置") {
-                Text(app.path.path).textSelection(.enabled)
+            InspectorSection(title: "安装位置") {
+                Text(app.path.path).font(.system(size: 13)).foregroundStyle(Theme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
             if !embeddedSystemExtensions.isEmpty {
-                Section("内置系统扩展") {
+                InspectorSection(title: "内置系统扩展") {
                     ForEach(embeddedSystemExtensions, id: \.path) { entry in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(entry.title).fontWeight(.medium)
-                            Text(entry.bundleIdentifier).foregroundStyle(.secondary)
-                            Text(entry.path.path).font(.caption).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(entry.title).font(.system(size: 13, weight: .medium))
+                            Text(entry.bundleIdentifier).font(.system(size: 12)).foregroundStyle(Theme.inkSecondary)
+                            Text(entry.path.path).font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
+                                .lineLimit(1).truncationMode(.middle)
                         }
                         .textSelection(.enabled)
                     }
                 }
             }
-        }.formStyle(.grouped)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func fact(_ caption: String, _ value: String, note: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(caption).font(.system(size: 12)).foregroundStyle(Theme.inkTertiary)
+            Text(value).font(.system(size: 18, weight: .semibold)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.7).textSelection(.enabled)
+            if let note {
+                Text(note).font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
+                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(note)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 }
 
 // MARK: - AppKit host
+
+/// Settings in a window of their own, as macOS apps keep them: they no longer cover the main window, and the
+/// main window stays usable while they are open. Closing the window applies them (a rescan when needed).
+@MainActor
+final class SettingsWindowController: NSObject, NSWindowDelegate {
+    private let window: NSWindow
+    private weak var store: AppStore?
+
+    init(store: AppStore) {
+        self.store = store
+        let root = PreferencesView(inWindow: true).environmentObject(store).tint(Theme.accent).noFocusRing()
+            .buttonStyle(WorkspaceButtonStyle()).foregroundStyle(Theme.inkPrimary)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 560),
+                          styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        window.title = "设置"
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: root)
+        window.setFrameAutosaveName("CleroSettings")
+        if !window.setFrameUsingName("CleroSettings") { window.center() }
+        super.init()
+        window.delegate = self
+    }
+
+    func show() {
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    var isVisible: Bool { window.isVisible }
+
+    func close() {
+        if window.isVisible { window.close() }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let store else { return }
+        if store.showPreferences { store.showPreferences = false }
+        // A menu bar app goes back to the menu bar once its last window closes.
+        let mainVisible = NSApp.windows.contains { $0 !== window && $0.isVisible && $0.title == "Clero" }
+        if store.preferences.showMenuBar && !mainVisible { NSApp.setActivationPolicy(.accessory) }
+        DispatchQueue.main.async { store.scanAfterSettings() }
+    }
+}
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, NSPopoverDelegate {
@@ -5583,6 +5887,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusPopoverClosedAt: Date?
     private var helperPreference: AnyCancellable?
     private var trashNoticePreference: AnyCancellable?
+    private var settingsWindow: SettingsWindowController?
+    private var settingsPresentation: AnyCancellable?
+    private var permissionPresentation: AnyCancellable?
     private var trashNotice: TrashNoticePanel?
     private var removalTermination: AnyCancellable?
     private var removalQuit: AnyCancellable?
@@ -5592,6 +5899,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         SlimScrollers.install()
+        SmoothWheelScrolling.install()
         NotificationCenter.default.addObserver(forName: .cleroQuitRequested, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.quitClosingSheets(nil) }
         }
@@ -5639,6 +5947,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         trashNoticePreference = store.$trashOffers.map(\.isEmpty).removeDuplicates().receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.updateTrashNotice() }
+        settingsPresentation = store.$showPreferences.receive(on: RunLoop.main).sink { [weak self] show in
+            guard let self else { return }
+            if show {
+                if self.settingsWindow == nil { self.settingsWindow = SettingsWindowController(store: self.store) }
+                NSApp.setActivationPolicy(.regular)
+                self.settingsWindow?.show()
+            } else {
+                self.settingsWindow?.close()
+            }
+        }
+        // The setup sheet belongs to the main window; bring it forward when settings asked for it.
+        permissionPresentation = store.$showDiskAccessPrompt.removeDuplicates().filter { $0 }.receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.displayWindow() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -5775,7 +6096,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func windowWillClose(_ notification: Notification) {
-        if store.preferences.showMenuBar { NSApp.setActivationPolicy(.accessory) }
+        if store.preferences.showMenuBar && settingsWindow?.isVisible != true { NSApp.setActivationPolicy(.accessory) }
         DispatchQueue.main.async { [weak self] in self?.updateTrashNotice() }
     }
 
@@ -5881,7 +6202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var canOpenMenuSheet: Bool {
         guard let window, window.attachedSheet == nil else { return false }
         // Store requests can precede SwiftUI attaching the sheet to the window.
-        return !store.openingReview && !store.showRemove && !store.showPreferences && !store.showAbout &&
+        return !store.openingReview && !store.showRemove && !store.showAbout &&
             store.permissionsApp == nil && store.infoApp == nil &&
             store.startupRequest == nil
     }
@@ -5893,20 +6214,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func openSettings() {
-        guard canOpenMenuSheet else { return }
-        displayWindow()
         store.showPreferences = true
     }
 
     @objc private func openPermissionSetup() {
-        guard canOpenMenuSheet || store.showPreferences else { return }
+        guard canOpenMenuSheet else { return }
         displayWindow()
         store.openPermissionSetup()
     }
 
     @objc private func checkForUpdates() {
-        guard canOpenMenuSheet else { return }
-        displayWindow()
         store.preferencesSection = .updates
         store.showPreferences = true
         SoftwareUpdater.shared.check()
@@ -5924,7 +6241,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         alert.addButton(withTitle: "跳过此版本")
         switch alert.runModal() {
         case .alertFirstButtonReturn:
-            displayWindow()
             store.preferencesSection = .updates
             store.showPreferences = true
         case .alertThirdButtonReturn:
@@ -5950,8 +6266,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(openAbout) || menuItem.action == #selector(openSettings) ||
-            menuItem.action == #selector(checkForUpdates) || menuItem.action == #selector(openPermissionSetup) ||
+        if menuItem.action == #selector(openSettings) || menuItem.action == #selector(checkForUpdates) { return true }
+        if menuItem.action == #selector(openAbout) || menuItem.action == #selector(openPermissionSetup) ||
             menuItem.action == #selector(openDiskAccessSettings) { return canOpenMenuSheet }
         if menuItem.action == #selector(showSelectedPermissions) {
             return canOpenMenuSheet && !store.scanning && store.tab == .applications && store.selectedApp != nil

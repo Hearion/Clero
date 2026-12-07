@@ -74,13 +74,13 @@ private struct TrashNoticeView: View {
                             Text(offer.name).lineLimit(1).truncationMode(.middle)
                             Spacer()
                             Text("\(offer.itemCount) 项 · \(humanSize(offer.bytes))")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(Theme.meta).foregroundStyle(Theme.inkTertiary)
                         }
                     }
                 }.padding(.trailing, 4)
             }
             if let note {
-                Text(note).font(.caption).foregroundStyle(.secondary)
+                Text(note).font(Theme.meta).foregroundStyle(Theme.inkTertiary)
             }
             WorkspaceRule()
             HStack {

@@ -141,6 +141,8 @@ struct OrganizerPreferences: Codable, Equatable {
     }
 
     func excludes(_ url: URL, in scope: OrganizerExclusionScope) -> Bool {
+        // Views call this while drawing; with no rule for the scope there is nothing to resolve on disk.
+        guard exclusions.contains(where: { $0.scope == scope }) else { return false }
         let path = url.path
         let normalized: String
         if path.hasPrefix("/private/var/folders/") {

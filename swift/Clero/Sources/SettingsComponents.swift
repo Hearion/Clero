@@ -142,7 +142,7 @@ struct SettingsTag: View {
     let text: String
 
     var body: some View {
-        Text(text).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Theme.inkTertiary)
+        Text(text).font(Theme.metaMedium).foregroundStyle(Theme.inkTertiary)
             .padding(.horizontal, 7).padding(.vertical, 2.5)
             .background(Theme.inset, in: Capsule())
     }
@@ -158,7 +158,7 @@ struct SettingsRemoveButton: View {
         Button(action: action) {
             Image(systemName: "minus.circle.fill")
                 .font(.system(size: 15))
-                .foregroundStyle(hovering ? Theme.destructive : Theme.inkTertiary.opacity(0.7))
+                .foregroundStyle(hovering ? Theme.destructive : Theme.inkTertiary)
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }

@@ -217,7 +217,7 @@ struct MaintenancePane: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("维护代理已安装").font(.system(size: 11.5, weight: .semibold))
                     Text("用于需要管理员权限的任务，空闲时自动退出。")
-                        .font(.system(size: 10.5)).foregroundStyle(Theme.inkTertiary).lineLimit(2)
+                        .font(Theme.meta).foregroundStyle(Theme.inkTertiary).lineLimit(2)
                 }
                 Spacer(minLength: 4)
                 Button(removingAgent ? "正在移除…" : "移除…") { removeAgent() }
@@ -226,7 +226,7 @@ struct MaintenancePane: View {
                     .help("停止并删除 /Library 中的 Clero 维护代理")
             }
             if let agentMessage {
-                Text(agentMessage).font(.system(size: 10.5)).foregroundStyle(Theme.cautionText)
+                Text(agentMessage).font(Theme.meta).foregroundStyle(Theme.cautionText)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -444,6 +444,8 @@ struct MaintenancePane: View {
 
 /// A live figure that tells whether a task is worth running right now.
 private struct MaintenanceReading: View {
+    private struct Sampling: Hashable { let task: MaintenanceTask; let active: Bool }
+    @Environment(\.isEnabled) private var isActive
     let task: MaintenanceTask
     @ObservedObject var session: MaintenanceSession
     @State private var usage: SystemUsage?
@@ -464,8 +466,9 @@ private struct MaintenanceReading: View {
                 EmptyView()
             }
         }
-        .task(id: task) {
-            guard task == .ram || task == .snapshots || task == .permissions || task == .spotlight else { return }
+        // A page once opened stays mounted but disabled when another one is in front; it stops sampling then.
+        .task(id: Sampling(task: task, active: isActive)) {
+            guard isActive, task == .ram || task == .snapshots || task == .permissions || task == .spotlight else { return }
             let sampler = SystemUsageSampler()
             while !Task.isCancelled {
                 usage = await sampler.sample()
@@ -575,10 +578,10 @@ private struct RunStep: View {
                 ProgressView().controlSize(.small).scaleEffect(0.8)
             case .completed:
                 Circle().fill(Theme.success)
-                Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
+                Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.onSuccess)
             case .failed:
                 Circle().fill(Theme.caution)
-                Image(systemName: "exclamationmark").font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
+                Image(systemName: "exclamationmark").font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.onCaution)
             case .skipped:
                 Circle().fill(Theme.inset)
                 Image(systemName: "minus").font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.inkSecondary)

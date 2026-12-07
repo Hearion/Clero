@@ -82,10 +82,10 @@ struct DirectoryDisclosure<Label: View>: View {
         case .none:
             ProgressView().controlSize(.mini).accessibilityLabel("正在读取文件夹")
         case .failure:
-            Text("无法读取此文件夹。").font(.caption).foregroundStyle(Theme.inkTertiary).padding(.top, 4)
+            Text("无法读取此文件夹。").font(Theme.meta).foregroundStyle(Theme.inkTertiary).padding(.top, 4)
         case .success(let entries):
             if entries.isEmpty {
-                Text("空文件夹").font(.caption).foregroundStyle(Theme.inkTertiary).padding(.top, 4)
+                Text("空文件夹").font(Theme.meta).foregroundStyle(Theme.inkTertiary).padding(.top, 4)
             } else {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(entries.prefix(DirectoryEntry.listingLimit)) { entry in
@@ -93,7 +93,7 @@ struct DirectoryDisclosure<Label: View>: View {
                     }
                     if entries.count > DirectoryEntry.listingLimit {
                         Text("仅显示前 \(DirectoryEntry.listingLimit) 项，其余项目可在访达中查看。")
-                            .font(.caption).foregroundStyle(Theme.inkTertiary)
+                            .font(Theme.meta).foregroundStyle(Theme.inkTertiary)
                             .padding(.horizontal, 8).padding(.vertical, 4)
                     }
                 }
@@ -118,7 +118,7 @@ private struct DirectoryEntryRow: View {
                 Text(entry.name).font(.system(size: 12)).foregroundStyle(Theme.inkPrimary)
                 if showsPath {
                     Text((entry.url.path as NSString).abbreviatingWithTildeInPath)
-                        .font(.system(size: 10.5)).foregroundStyle(Theme.inkTertiary)
+                        .font(Theme.meta).foregroundStyle(Theme.inkTertiary)
                 }
             }
             .lineLimit(1)

@@ -21,21 +21,18 @@ enum ProcessCommand {
         }
     }
 
+    private static let outputLimit = 4 * 1_024 * 1_024
+    private static let errorTail = 6_144
+
+    /// Output is read from pipes in memory: commands run on every scan (ps, lsof, git), and spooling them
+    /// through files meant a folder, two files and a delete on the disk for each one.
     private static func execute(_ executable: URL, arguments: [String], environment: [String: String],
                                 timeout: TimeInterval?, validateBeforeLaunching: (() throws -> Void)?) throws -> CommandResult {
-        let fm = FileManager.default
-        let scratch = fm.temporaryDirectory.appendingPathComponent("clero-command-\(UUID().uuidString)")
-        try fm.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: scratch) }
-        let outputFile = scratch.appendingPathComponent("output")
-        let errorFile = scratch.appendingPathComponent("error")
-        try Data().write(to: outputFile)
-        try Data().write(to: errorFile)
-        let output = try FileHandle(forWritingTo: outputFile)
-        let errors = try FileHandle(forWritingTo: errorFile)
+        let output = try PipeReader(limit: outputLimit, keepsTail: false)
+        let errors = try PipeReader(limit: errorTail, keepsTail: true)
         defer {
-            try? output.close()
-            try? errors.close()
+            output.closeWriter()
+            errors.closeWriter()
         }
 
         let command = Process()
@@ -43,12 +40,23 @@ enum ProcessCommand {
         command.arguments = arguments
         command.environment = ProcessInfo.processInfo.environment.merging(environment) { _, override in override }
         command.standardInput = FileHandle.nullDevice
-        command.standardOutput = output
-        command.standardError = errors
+        command.standardOutput = output.writer
+        command.standardError = errors.writer
         let completed = DispatchSemaphore(value: 0)
         command.terminationHandler = { _ in completed.signal() }
-        try validateBeforeLaunching?()
-        try command.run()
+        do {
+            try validateBeforeLaunching?()
+            try command.run()
+        } catch {
+            output.discard()
+            errors.discard()
+            throw error
+        }
+        // The child has its own copies now; without closing ours the reads would never see the end.
+        output.closeWriter()
+        errors.closeWriter()
+        output.start()
+        errors.start()
         if let timeout, completed.wait(timeout: .now() + timeout) == .timedOut {
             if command.isRunning { command.terminate() }
             if completed.wait(timeout: .now() + 2) == .timedOut, command.isRunning {
@@ -58,19 +66,90 @@ enum ProcessCommand {
             throw CommandFailure("命令执行超时。")
         }
         command.waitUntilExit()
-        let size = try outputFile.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard size <= 4 * 1_024 * 1_024 || timeout == nil else {
+        // A process the command left behind may hold the pipes open; don't wait for it for long.
+        let (data, overflowed) = output.finish(waiting: 2)
+        guard !overflowed || timeout == nil else {
             throw CommandFailure("命令输出超出 4 MB。")
         }
-        let stderr = try FileHandle(forReadingFrom: errorFile)
-        defer { try? stderr.close() }
-        let length = try errorFile.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        if length > 6_144 { try stderr.seek(toOffset: UInt64(length - 6_144)) }
-        let tail = try stderr.read(upToCount: 6_144) ?? Data()
-        let error = String(decoding: tail, as: UTF8.self)
+        let error = String(decoding: errors.finish(waiting: 1).data, as: UTF8.self)
             .split(whereSeparator: \.isNewline).suffix(6).joined(separator: "\n")
-        let data = size <= 4 * 1_024 * 1_024 ? try Data(contentsOf: outputFile) : Data()
-        return CommandResult(status: command.terminationStatus, data: data, error: error)
+        return CommandResult(status: command.terminationStatus, data: overflowed ? Data() : data, error: error)
+    }
+}
+
+/// Drains one end of a pipe on its own thread, so a chatty command never blocks on a full pipe.
+private final class PipeReader: @unchecked Sendable {
+    let writer: FileHandle
+    private let readDescriptor: Int32
+    private var writeDescriptor: Int32
+    private let limit: Int
+    private let keepsTail: Bool
+    private let lock = NSLock()
+    private let done = DispatchSemaphore(value: 0)
+    private var buffer = Data()
+    private var overflowed = false
+
+    init(limit: Int, keepsTail: Bool) throws {
+        var descriptors: [Int32] = [-1, -1]
+        guard pipe(&descriptors) == 0 else { throw CommandFailure("无法启动命令。") }
+        // Close-on-exec keeps other commands started at the same time from inheriting either end.
+        for descriptor in descriptors { _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC) }
+        readDescriptor = descriptors[0]
+        writeDescriptor = descriptors[1]
+        writer = FileHandle(fileDescriptor: descriptors[1], closeOnDealloc: false)
+        self.limit = limit
+        self.keepsTail = keepsTail
+    }
+
+    func closeWriter() {
+        lock.lock()
+        defer { lock.unlock() }
+        if writeDescriptor >= 0 {
+            close(writeDescriptor)
+            writeDescriptor = -1
+        }
+    }
+
+    /// For a command that never started: nothing will be read.
+    func discard() {
+        closeWriter()
+        close(readDescriptor)
+    }
+
+    func start() {
+        let thread = Thread { [self] in
+            var chunk = [UInt8](repeating: 0, count: 65_536)
+            while true {
+                let count = chunk.withUnsafeMutableBytes { read(readDescriptor, $0.baseAddress, $0.count) }
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { break }
+                lock.lock()
+                if keepsTail {
+                    buffer.append(contentsOf: chunk[0..<count])
+                    if buffer.count > limit { buffer.removeFirst(buffer.count - limit) }
+                } else if !overflowed {
+                    if buffer.count + count > limit {
+                        overflowed = true
+                        buffer = Data()
+                    } else {
+                        buffer.append(contentsOf: chunk[0..<count])
+                    }
+                }
+                lock.unlock()
+            }
+            close(readDescriptor)
+            done.signal()
+        }
+        thread.stackSize = 256 * 1_024
+        thread.start()
+    }
+
+    /// What was read so far, once the writer side closed or `seconds` passed.
+    func finish(waiting seconds: TimeInterval) -> (data: Data, overflowed: Bool) {
+        _ = done.wait(timeout: .now() + seconds)
+        lock.lock()
+        defer { lock.unlock() }
+        return (buffer, overflowed)
     }
 }
 

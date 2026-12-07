@@ -133,15 +133,21 @@ struct FileInspectionRow<AdditionalActions: View>: ViewModifier {
     }
 
     @ViewBuilder private func keyboardFocus(_ content: some View) -> some View {
+        // The key view is an AppKit view. Only the focused row carries one: a view per row makes every row a
+        // scrolling list brings in host an NSView, and the list stutters.
         if let handlesListKeys {
-            content.background(FileInspectionKeys(focused: isActive && handlesListKeys, handle: perform))
+            content.background {
+                if isActive && handlesListKeys { FileInspectionKeys(focused: true, handle: perform) }
+            }
         } else {
             content
                 .focusable()
                 .noFocusRing()
                 .focused($focused)
                 .simultaneousGesture(TapGesture().onEnded { focused = true })
-                .background(FileInspectionKeys(focused: isActive && focused, handle: perform))
+                .background {
+                    if isActive && focused { FileInspectionKeys(focused: true, handle: perform) }
+                }
         }
     }
 

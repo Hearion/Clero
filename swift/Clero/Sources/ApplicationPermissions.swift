@@ -85,7 +85,11 @@ struct AppPermissionRow: Identifiable, Equatable {
 struct AppPermissionSnapshot {
     let rows: [AppPermissionRow]
     let readStores: Int
+    /// The stores that exist. A store that is not there is not one Clero failed to read.
     let storeCount: Int
+    /// The per-user store does not exist: newer macOS versions keep personal grants (camera, microphone,
+    /// folders) where no app can read them, so they are only visible in System Settings.
+    var personalStoreMissing = false
 }
 
 enum ApplicationPermissions {
@@ -104,10 +108,61 @@ enum ApplicationPermissions {
     }
 
     static func read(_ subject: AppPermissionSubject, databases: [URL]? = nil) -> AppPermissionSnapshot {
-        let locations = databases ?? stores
+        let candidates = databases ?? stores
+        // Only a store that is reported as absent is left out; one that cannot even be looked at counts as unread.
+        let locations = candidates.filter { url in
+            var information = stat()
+            return stat(url.path, &information) == 0 || errno != ENOENT
+        }
+        let personalMissing = databases == nil && !locations.contains(stores[0])
         let paths = subject.executablePaths
         let sources = locations.compactMap { access(in: $0, subject: subject, paths: paths) }
         var validation = [Data: [URL: Bool]]()
+        return snapshot(subject, sources: sources, storeCount: locations.count, personalMissing: personalMissing,
+                        validation: &validation)
+    }
+
+    /// Every subject at once, for sorting the application list: each store is opened and read once rather
+    /// than once per app, and signing checks are shared between apps.
+    static func readAll(_ subjects: [AppPermissionSubject], databases: [URL]? = nil,
+                        isCancelled: () -> Bool = { false }) -> [AppPermissionSnapshot] {
+        let locations = (databases ?? stores).filter { url in
+            var information = stat()
+            return stat(url.path, &information) == 0 || errno != ENOENT
+        }
+        let personalMissing = databases == nil && !locations.contains(stores[0])
+        let indexes = locations.compactMap(allAccess(in:))
+        var validation = [Data: [URL: Bool]]()
+        var snapshots: [AppPermissionSnapshot] = []
+        for subject in subjects {
+            if isCancelled() { break }
+            let sources = indexes.map { index in
+                (index[ClientKey(path: false, client: subject.bundleID)] ?? [])
+                    + subject.executablePaths.flatMap { index[ClientKey(path: true, client: $0)] ?? [] }
+            }
+            snapshots.append(snapshot(subject, sources: sources, storeCount: locations.count,
+                                      personalMissing: personalMissing, validation: &validation))
+        }
+        return snapshots
+    }
+
+    /// Size, time and inode of each store and its write-ahead log: an unchanged stamp means unchanged grants.
+    static func storeStamp() -> [Int64] {
+        stores.flatMap { [$0.path, $0.path + "-wal"] }.flatMap { path -> [Int64] in
+            var information = stat()
+            guard stat(path, &information) == 0 else { return [-1, Int64(errno)] }
+            return [Int64(information.st_size), Int64(information.st_mtimespec.tv_sec),
+                    Int64(information.st_mtimespec.tv_nsec), Int64(bitPattern: UInt64(information.st_ino))]
+        }
+    }
+
+    private struct ClientKey: Hashable {
+        let path: Bool
+        let client: String
+    }
+
+    private static func snapshot(_ subject: AppPermissionSubject, sources: [[Entry]], storeCount: Int,
+                                 personalMissing: Bool, validation: inout [Data: [URL: Bool]]) -> AppPermissionSnapshot {
         var categories: [String: Set<Entry>] = [:]
         for item in sources.joined() {
             if let requirement = item.requirement {
@@ -133,7 +188,46 @@ enum ApplicationPermissions {
                                     recipients: Set(grants.compactMap(\.recipient)).sorted(),
                                     resetService: canReset ? category.resetService : nil)
         }
-        return AppPermissionSnapshot(rows: rows, readStores: sources.count, storeCount: locations.count)
+        return AppPermissionSnapshot(rows: rows, readStores: sources.count, storeCount: storeCount,
+                                     personalStoreMissing: personalMissing)
+    }
+
+    /// Every app and path row of one store, by client.
+    private static func allAccess(in url: URL) -> [ClientKey: [Entry]]? {
+        var handle: OpaquePointer?
+        let opened = sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READONLY, nil)
+        defer { if let handle { sqlite3_close(handle) } }
+        guard opened == SQLITE_OK, let handle else { return nil }
+        sqlite3_busy_timeout(handle, 700)
+        let query = """
+            SELECT service, CASE WHEN client_type = 1 THEN client END, auth_value,
+                   auth_reason, policy_id, csreq, indirect_object_identifier, client_type, client
+            FROM access
+            WHERE client_type IN (0, 1)
+            """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, query, -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
+        defer { sqlite3_finalize(statement) }
+        var index: [ClientKey: [Entry]] = [:]
+        var result = sqlite3_step(statement)
+        while result == SQLITE_ROW {
+            if let entry = entry(statement), let client = columnText(statement, 8) {
+                index[ClientKey(path: sqlite3_column_int(statement, 7) == 1, client: client), default: []].append(entry)
+            }
+            result = sqlite3_step(statement)
+        }
+        return result == SQLITE_DONE ? index : nil
+    }
+
+    private static func entry(_ statement: OpaquePointer) -> Entry? {
+        let value = sqlite3_column_int(statement, 2)
+        guard value == 2 || value == 3, let name = columnText(statement, 0), name.hasPrefix("kTCCService") else { return nil }
+        let size = Int(sqlite3_column_bytes(statement, 5))
+        let requirement = size > 0 ? sqlite3_column_blob(statement, 5).map { Data(bytes: $0, count: size) } : nil
+        let recipient = columnText(statement, 6).flatMap { $0.isEmpty || $0 == "UNUSED" ? nil : $0 }
+        let managed = sqlite3_column_int(statement, 3) == 6 || sqlite3_column_type(statement, 4) != SQLITE_NULL
+        return Entry(service: String(name.dropFirst("kTCCService".count)), clientPath: columnText(statement, 1),
+                     value: value, managed: managed, requirement: requirement, recipient: recipient)
     }
 
     private static func access(in url: URL, subject: AppPermissionSubject, paths: [String]) -> [Entry]? {
@@ -160,16 +254,7 @@ enum ApplicationPermissions {
         var entries: [Entry] = []
         var result = sqlite3_step(statement)
         while result == SQLITE_ROW {
-            let value = sqlite3_column_int(statement, 2)
-            if (value == 2 || value == 3), let name = columnText(statement, 0), name.hasPrefix("kTCCService") {
-                let size = Int(sqlite3_column_bytes(statement, 5))
-                let requirement = size > 0 ? sqlite3_column_blob(statement, 5).map { Data(bytes: $0, count: size) } : nil
-                let recipient = columnText(statement, 6).flatMap { $0.isEmpty || $0 == "UNUSED" ? nil : $0 }
-                let managed = sqlite3_column_int(statement, 3) == 6 || sqlite3_column_type(statement, 4) != SQLITE_NULL
-                entries.append(.init(service: String(name.dropFirst("kTCCService".count)),
-                                     clientPath: columnText(statement, 1), value: value, managed: managed,
-                                     requirement: requirement, recipient: recipient))
-            }
+            if let entry = entry(statement) { entries.append(entry) }
             result = sqlite3_step(statement)
         }
         return result == SQLITE_DONE ? entries : nil

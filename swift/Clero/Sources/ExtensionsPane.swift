@@ -203,6 +203,8 @@ struct ExtensionsPane: View {
                 .font(.system(size: 12, weight: .medium)).monospacedDigit()
                 .foregroundStyle(checked == 0 ? Theme.inkSecondary : Theme.accentText)
                 .onTapGesture { if !removable.isEmpty { store.setExtensionsChecked(state != .all, items: removable) } }
+                .accessibilityAddTraits(removable.isEmpty ? [] : .isButton)
+                .accessibilityAction { if !removable.isEmpty { store.setExtensionsChecked(state != .all, items: removable) } }
             Spacer(minLength: 0)
         }
     }
@@ -290,15 +292,15 @@ struct ExtensionsPane: View {
                 InspectorGlyph(symbol: symbol(for: item), size: 30)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                    Text(extensionSource(item)).font(.caption).foregroundStyle(Theme.inkTertiary)
+                    Text(extensionSource(item)).font(Theme.meta).foregroundStyle(Theme.inkTertiary)
                         .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 3)
                 if store.newestExtensionIDs.contains(item.id) {
-                    Text("新增").font(.caption).foregroundStyle(Theme.accentText)
+                    Text("新增").font(Theme.meta).foregroundStyle(Theme.accentText)
                 }
                 if showsSize(item) {
-                    Text(humanSize(item.size)).font(.caption).monospacedDigit()
+                    Text(humanSize(item.size)).font(Theme.meta).monospacedDigit()
                 }
             }
             .padding(.vertical, 6)
@@ -370,7 +372,7 @@ struct ExtensionsPane: View {
 
     private func extensionMetric(_ label: String, value: String, enabled: Bool? = nil) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(label).font(.caption).foregroundStyle(Theme.inkSecondary)
+            Text(label).font(Theme.meta).foregroundStyle(Theme.inkSecondary)
             HStack(spacing: 5) {
                 if let enabled {
                     Circle().fill(enabled ? Theme.success : Theme.inkTertiary)

@@ -53,7 +53,11 @@ private actor MaintenanceRunner {
         // Only an app bundle, never anything macOS itself owns, and only the very folder the user reviewed.
         guard path.hasPrefix("/"), path.hasSuffix(".app"), !path.hasPrefix("/System/"),
               !path.split(separator: "/").contains("..") else { return (-1, "只能移除应用程序。") }
-        let bundle = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        // Without a password the helper only acts for an administrator, who could do the same with sudo: a
+        // standard account must never turn a root-owned bundle a daemon may run into one it can rewrite.
+        guard Self.isAdministrator(userID) else { return (-1, "当前账户不是管理员。") }
+        // No component of the path may be a symbolic link, not only the bundle itself.
+        let bundle = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard bundle >= 0 else { return (-1, "无法打开应用：\(String(cString: strerror(errno)))") }
         defer { close(bundle) }
         var info = stat()
@@ -61,11 +65,24 @@ private actor MaintenanceRunner {
               UInt32(truncatingIfNeeded: device) == UInt32(bitPattern: info.st_dev) else {
             return (-1, "应用的位置已变化，请重新检查移除项目。")
         }
+        // Installer packages leave root-owned bundles. Another person's app stays theirs: handing it over
+        // would let this account rewrite what they run, so that case goes through the password prompt.
+        guard info.st_uid == 0 else { return (-1, "应用不属于系统账户。") }
         if contents, let failure = Self.claimFolders(inside: bundle, owner: userID, depth: 0) { return (-1, failure) }
         guard Self.claim(bundle, owner: userID) else {
             return (-1, "无法更改应用的所有者：\(String(cString: strerror(errno)))")
         }
         return (0, "")
+    }
+
+    private static func isAdministrator(_ user: uid_t) -> Bool {
+        guard let account = getpwuid(user), let admin = getgrnam("admin") else { return false }
+        let adminID = Int32(bitPattern: admin.pointee.gr_gid)
+        var groups = [Int32](repeating: 0, count: 256)
+        var count = Int32(groups.count)
+        guard getgrouplist(account.pointee.pw_name, Int32(bitPattern: account.pointee.pw_gid),
+                           &groups, &count) == 0 else { return false }
+        return groups.prefix(Int(count)).contains(adminID)
     }
 
     private static func claim(_ folder: Int32, owner: uid_t) -> Bool {

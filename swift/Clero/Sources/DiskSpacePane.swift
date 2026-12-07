@@ -8,6 +8,8 @@ struct DiskSpacePane: View {
     @State private var openedFolder: String?
     /// The selected breakdown row. The large-file list narrows to the files inside it.
     @State private var focusedFolder: String?
+    /// The right column lists the installers in Downloads and on the Desktop instead of the large files.
+    @State private var showsInstallers = false
 
     /// Rows of one level beyond this many are folded into a closing line: a folder of downloads can hold thousands.
     private static let childLimit = 80
@@ -29,15 +31,9 @@ struct DiskSpacePane: View {
         let files = space.files(matching: store.search, in: scope)
         WorkspaceSplit {
             VStack(spacing: 0) {
-                PaneBar(title: space.volumeName) {
-                    if let volume = space.volume {
-                        Text("共 \(humanSize(volume.total))").font(.system(size: 11.5)).monospacedDigit()
-                            .foregroundStyle(Theme.inkTertiary)
-                    }
-                }
-                WorkspaceRule()
                 DiskVolumeSummary(space: space)
                 if space.limitedAccess { accessNotice }
+                TrashReminder(trash: store.trashBin)
                 WorkspaceRule()
                 levelBar(opened)
                 WorkspaceRule()
@@ -65,33 +61,13 @@ struct DiskSpacePane: View {
             }
         } inspector: {
             VStack(spacing: 0) {
-                PaneBar(title: "大文件", count: space.hasListed ? files.count.formatted() : nil) {
-                    WorkspaceSegmented(selection: $space.threshold,
-                                       options: DiskLargeFileThreshold.allCases.map { ($0, $0.title) }, label: "大文件下限")
-                        .help("只列出不小于这个大小的文件")
-                    fileOptions
-                }
-                WorkspaceRule()
-                if let scope { scopeStrip(scope) }
-                if files.isEmpty {
-                    emptyFiles(scoped: scope != nil)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(Array(files.enumerated()), id: \.element.id) { index, file in
-                                if index > 0 { Divider().padding(.leading, 78) }
-                                DiskLargeFileRow(file: file, space: space)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                    }
-                    .background(Theme.surface)
-                }
+                if showsInstallers { installerList } else { largeFileList(files, scope: scope) }
                 footer
             }
         }
         .onAppear {
             if !space.hasListed && !space.scanning && !space.wasCancelled { space.scan() }
+            store.trashBin.refresh()
         }
     }
 
@@ -154,7 +130,7 @@ struct DiskSpacePane: View {
             ForEach(rows) { folderRow($0, largest: largest, opens: opened == nil) }
             if !rest.isEmpty {
                 Text("另有 \(rest.count.formatted()) 个较小的项目，共 \(humanSize(rest.reduce(0) { $0 + $1.size }))")
-                    .font(.caption).foregroundStyle(Theme.inkTertiary)
+                    .font(Theme.meta).foregroundStyle(Theme.inkTertiary)
                     .padding(.vertical, 4)
                     .listRowBackground(Color.clear)
             }
@@ -169,7 +145,7 @@ struct DiskSpacePane: View {
             DiskFolderIcon(folder: folder)
             VStack(alignment: .leading, spacing: 3) {
                 Text(folder.name).lineLimit(1).truncationMode(.middle)
-                Text(caption(folder)).font(.caption).lineLimit(1)
+                Text(caption(folder)).font(Theme.meta).lineLimit(1)
                     .foregroundStyle(folder.state == .unreadable || folder.blocked > 0 ? Theme.cautionText : Theme.inkTertiary)
             }
             Spacer(minLength: 6)
@@ -237,6 +213,109 @@ struct DiskSpacePane: View {
     }
 
     // MARK: Large files
+
+    @ViewBuilder private func largeFileList(_ files: [DiskLargeFile], scope: DiskFolderEntry?) -> some View {
+        PaneBar(title: "大文件", count: space.hasListed ? files.count.formatted() : nil) {
+            WorkspaceSegmented(selection: $space.threshold,
+                               options: DiskLargeFileThreshold.allCases.map { ($0, $0.title) }, label: "大文件下限")
+                .help("只列出不小于这个大小的文件")
+            fileOptions
+        }
+        WorkspaceRule()
+        if let scope { scopeStrip(scope) }
+        if !space.installers.isEmpty { installerStrip }
+        if files.isEmpty {
+            emptyFiles(scoped: scope != nil)
+        } else {
+            fileRows(files.map { ($0, nil) })
+        }
+    }
+
+    private func fileRows(_ rows: [(file: DiskLargeFile, installedApp: String?)]) -> some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(Array(rows.enumerated()), id: \.element.file.id) { index, row in
+                    DiskLargeFileRow(file: row.file, selected: space.selection.contains(row.file.id),
+                                     installedApp: row.installedApp) { [space] in
+                        space.setSelected($0, file: row.file)
+                    }
+                    .equatable()
+                    // The rule belongs to its row, so it leaves together with the row.
+                    .overlay(alignment: .top) {
+                        if index > 0 { Divider().padding(.leading, 78) }
+                    }
+                    .transition(.asymmetric(insertion: .opacity,
+                                            removal: .opacity.combined(with: .move(edge: .trailing))))
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        .background(Theme.surface)
+    }
+
+    /// Points from the large files to the installers, which are mostly too small to be listed among them.
+    private var installerStrip: some View {
+        let redundant = space.redundantInstallers.count
+        return HStack(spacing: 8) {
+            Image(systemName: "shippingbox").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.accentText)
+                .accessibilityHidden(true)
+            Text("下载和桌面里有 \(space.installers.count.formatted()) 个安装包，共 \(humanSize(space.installersSize))"
+                 + (redundant > 0 ? "，\(redundant.formatted()) 个的应用已装好" : ""))
+                .font(.system(size: 12)).foregroundStyle(Theme.accentSoftText)
+                .lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 8)
+            Button("查看安装包") { showsInstallers = true }.buttonStyle(ChipButtonStyle())
+        }
+        .padding(.horizontal, 15).frame(height: 36)
+        .background(Theme.accentSoft)
+        .overlay(alignment: .bottom) { Theme.hairline.frame(height: 0.5) }
+    }
+
+    @ViewBuilder private var installerList: some View {
+        let installers = space.installers(matching: store.search)
+        let redundant = space.redundantInstallers
+        let unchecked = redundant.filter { !space.selection.contains($0.id) }
+        PaneBar(title: "安装包", count: installers.count.formatted()) {
+            Button {
+                showsInstallers = false
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold))
+                    Text("大文件")
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.accentText).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("返回大文件")
+        }
+        WorkspaceRule()
+        if !redundant.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.success).accessibilityHidden(true)
+                Text("\(redundant.count.formatted()) 个安装包的应用已经装好，共 \(humanSize(redundant.reduce(0) { $0 + $1.file.size }))")
+                    .font(.system(size: 12)).foregroundStyle(Theme.inkSecondary).lineLimit(1)
+                Spacer(minLength: 8)
+                Button(unchecked.isEmpty ? "已全部选择" : "选择这 \(redundant.count.formatted()) 个") {
+                    space.selectRedundantInstallers()
+                }
+                .buttonStyle(ChipButtonStyle())
+                .disabled(unchecked.isEmpty)
+                .help("应用已装好的安装包可以移除；移除前仍会列出清单")
+            }
+            .padding(.horizontal, 15).frame(height: 36)
+            .background(Theme.successSoft)
+            .overlay(alignment: .bottom) { Theme.hairline.frame(height: 0.5) }
+        }
+        if installers.isEmpty {
+            EmptyState(symbol: "shippingbox", title: store.search.isEmpty ? "没有安装包" : "没有匹配的安装包",
+                       message: store.search.isEmpty ? "下载和桌面里没有 .dmg、.pkg 或 .xip 安装包。"
+                                                     : "换一个搜索词试试。")
+        } else {
+            fileRows(installers.map { ($0.file, $0.installedApp?.name) })
+        }
+    }
 
     private var fileOptions: some View {
         HStack(spacing: 7) {
@@ -308,7 +387,7 @@ struct DiskSpacePane: View {
                     .padding(.horizontal, 7).padding(.vertical, 3)
                     .background(Theme.accentSoft, in: Capsule())
             } else {
-                Text("逐个勾选要移除的文件，它们会移到废纸篓").font(.system(size: 12))
+                Text(showsInstallers ? "勾选要移除的安装包，它们会移到废纸篓" : "逐个勾选要移除的文件，它们会移到废纸篓").font(.system(size: 12))
                     .foregroundStyle(Theme.inkTertiary).lineLimit(1)
             }
             Spacer(minLength: 0)
@@ -352,43 +431,53 @@ private struct DiskVolumeSummary: View {
         ]
     }
 
+    /// One compact block: the volume and what is free on its first line, the bar, then one line of legend.
+    /// What is free is said in the headline, so the legend leaves it out.
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            if let volume = space.volume {
-                let parts = parts(volume)
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(humanSize(volume.available)).font(.system(size: 22, weight: .semibold)).tracking(-0.4)
-                        .monospacedDigit().contentTransition(.numericText())
-                    Text("可用").font(.system(size: 12)).foregroundStyle(Theme.inkSecondary)
-                    Spacer(minLength: 6)
-                    Text("已用 \(humanSize(volume.used))").font(.system(size: 11.5)).monospacedDigit()
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(space.volumeName).font(Theme.sectionTitle).lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 6)
+                if let volume = space.volume {
+                    Text(humanSize(volume.available)).font(.system(size: 15, weight: .semibold)).monospacedDigit()
+                        .contentTransition(.numericText())
+                    Text("可用，共 \(humanSize(volume.total))").font(.system(size: 11.5)).monospacedDigit()
                         .foregroundStyle(Theme.inkTertiary)
                 }
+            }
+            if let volume = space.volume {
+                let parts = parts(volume)
                 bar(parts.filter { $0.size > 0 }, total: volume.total)
-                LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
-                          alignment: .leading, spacing: 5) {
-                    ForEach(parts) { part in
-                        HStack(spacing: 5) {
-                            Circle().fill(part.color).frame(width: 8, height: 8)
-                                .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: part.id == "free" ? 1 : 0))
-                            Text(part.title).foregroundStyle(Theme.inkSecondary).lineLimit(1)
-                            Text(humanSize(part.size)).monospacedDigit().foregroundStyle(Theme.inkTertiary).lineLimit(1)
-                                .contentTransition(.numericText())
-                        }
-                        .font(.system(size: 11))
-                        .help(part.note ?? part.title)
-                        .accessibilityElement(children: .combine)
-                    }
+                    .help("已用 \(humanSize(volume.used))")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { legend(parts) }
+                    LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
+                              alignment: .leading, spacing: 4) { legend(parts) }
                 }
             } else {
-                Capsule().fill(Theme.inset).frame(height: 12)
+                Capsule().fill(Theme.inset).frame(height: 8)
                 Text(space.scanning ? "正在读取启动磁盘…" : "无法读取启动磁盘的容量")
-                    .font(.caption).foregroundStyle(Theme.inkTertiary)
+                    .font(Theme.meta).foregroundStyle(Theme.inkTertiary)
             }
         }
-        .padding(.horizontal, 15).padding(.vertical, 13)
+        .padding(.horizontal, 15).padding(.top, 13).padding(.bottom, 11)
         .frame(maxWidth: .infinity, alignment: .leading)
         .animation(.easeOut(duration: 0.25), value: space.homeSize)
+    }
+
+    private func legend(_ parts: [Part]) -> some View {
+        ForEach(parts.filter { $0.id != "free" }) { part in
+            HStack(spacing: 4) {
+                Circle().fill(part.color).frame(width: 7, height: 7)
+                Text(part.title).foregroundStyle(Theme.inkSecondary)
+                Text(humanSize(part.size)).monospacedDigit().foregroundStyle(Theme.inkTertiary)
+                    .contentTransition(.numericText())
+            }
+            .font(.system(size: 11)).lineLimit(1).fixedSize()
+            .help(part.note ?? part.title)
+            .accessibilityElement(children: .combine)
+        }
     }
 
     private func bar(_ parts: [Part], total: Int64) -> some View {
@@ -403,7 +492,7 @@ private struct DiskVolumeSummary: View {
             .frame(width: geometry.size.width, alignment: .leading)
             .clipShape(Capsule())
         }
-        .frame(height: 12)
+        .frame(height: 8)
         .accessibilityHidden(true)
     }
 }
@@ -411,13 +500,22 @@ private struct DiskVolumeSummary: View {
 // MARK: - Rows
 
 /// One large file: a checkbox that is only ever set by hand, what the file is and where, and its two actions.
-private struct DiskLargeFileRow: View {
+/// The row takes plain values instead of observing the store, so checking one file or any other change on the
+/// page redraws only the rows it touches.
+private struct DiskLargeFileRow: View, Equatable {
     let file: DiskLargeFile
-    @ObservedObject var space: DiskSpaceStore
+    let selected: Bool
+    /// For an installer: the installed app it matches.
+    var installedApp: String? = nil
+    let setSelected: (Bool) -> Void
     @State private var hovering = false
     @State private var showsPreview = false
 
     private static let dateFormat = Date.FormatStyle(date: .numeric, time: .omitted).locale(Locale(identifier: "zh-Hans"))
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.file == rhs.file && lhs.selected == rhs.selected && lhs.installedApp == rhs.installedApp
+    }
 
     private var location: String {
         (file.url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
@@ -433,16 +531,21 @@ private struct DiskLargeFileRow: View {
     }
 
     var body: some View {
-        let selection = Binding(get: { space.isSelected(file) }, set: { space.setSelected($0, file: file) })
+        let selection = Binding(get: { selected }, set: setSelected)
         HStack(spacing: 10) {
             CheckBox(isOn: selection, label: "选择 \(file.name)")
-            Image(nsImage: WorkspaceIcons.file(file.url)).resizable().interpolation(.high)
+            Image(nsImage: WorkspaceIcons.thumbnail(file.url, side: 32))
                 .frame(width: 32, height: 32).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(file.name).lineLimit(1).truncationMode(.middle)
                 HStack(spacing: 6) {
-                    DiskKindBadge(symbol: file.kind.symbol, title: file.kind.title)
-                    if file.inCloud { DiskKindBadge(symbol: "icloud", title: "云盘", caution: true) }
+                    if let installedApp {
+                        DiskKindBadge(symbol: "checkmark.circle", title: "已装 \(installedApp)", tone: .success)
+                            .help("\(installedApp) 已经安装，这个安装包已经用不到了")
+                    } else {
+                        DiskKindBadge(symbol: file.kind.symbol, title: file.kind.title)
+                    }
+                    if file.inCloud { DiskKindBadge(symbol: "icloud", title: "云盘", tone: .caution) }
                     Text(location).font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
                         .lineLimit(1).truncationMode(.head)
                 }
@@ -464,7 +567,7 @@ private struct DiskLargeFileRow: View {
             .frame(width: 78, alignment: .trailing)
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
-        .background(selection.wrappedValue ? Theme.accentSoft.opacity(0.6) : Color.clear)
+        .background(selected ? Theme.accentSoft.opacity(0.6) : Color.clear)
         .onHover { hovering = $0 }
         .help(tooltip)
         .modifier(FileInspectionRow(url: file.url, removal: selection) { EmptyView() })
@@ -472,18 +575,20 @@ private struct DiskLargeFileRow: View {
 }
 
 private struct DiskKindBadge: View {
+    enum Tone { case plain, caution, success }
     let symbol: String
     let title: String
-    var caution = false
+    var tone = Tone.plain
 
     var body: some View {
         HStack(spacing: 3) {
             Image(systemName: symbol).font(.system(size: 9, weight: .medium)).accessibilityHidden(true)
-            Text(title).font(.system(size: 10.5, weight: .medium))
+            Text(title).font(Theme.metaMedium).lineLimit(1)
         }
-        .foregroundStyle(caution ? Theme.cautionText : Theme.inkSecondary)
+        .foregroundStyle(tone == .caution ? Theme.cautionText : tone == .success ? Theme.success : Theme.inkSecondary)
         .padding(.horizontal, 6).padding(.vertical, 1.5)
-        .background(caution ? Theme.cautionSoft : Theme.inset, in: Capsule())
+        .background(tone == .caution ? Theme.cautionSoft : tone == .success ? Theme.successSoft : Theme.inset,
+                    in: Capsule())
         .fixedSize()
     }
 }
@@ -498,7 +603,7 @@ private struct DiskFolderIcon: View {
         case .trash: InspectorGlyph(symbol: "trash", size: 30)
         case .folder, .applications:
             if let url = folder.url {
-                Image(nsImage: WorkspaceIcons.file(url)).resizable().interpolation(.high)
+                Image(nsImage: WorkspaceIcons.thumbnail(url, side: 30))
                     .frame(width: 30, height: 30).accessibilityHidden(true)
             } else {
                 InspectorGlyph(symbol: "folder", size: 30)
@@ -556,7 +661,7 @@ private struct DiskScanStatus: View {
                         .font(.system(size: 11.5, weight: .medium)).monospacedDigit()
                         .foregroundStyle(Theme.inkSecondary).lineLimit(1)
                     Text(activity.path.isEmpty ? " " : (activity.path as NSString).abbreviatingWithTildeInPath)
-                        .font(.system(size: 10.5)).foregroundStyle(Theme.inkTertiary)
+                        .font(Theme.meta).foregroundStyle(Theme.inkTertiary)
                         .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 0)

@@ -61,8 +61,11 @@ private struct RemovalReviewTotals {
 
 struct RemoveSheet: View {
     @EnvironmentObject private var store: AppStore
+    /// Observed here: the app store no longer forwards the Trash's changes.
+    @ObservedObject var trashBin: TrashBin
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expandedGroups: Set<String>?
+    @State private var confirmsForceQuit = false
 
     private var resetting: Bool { store.appRemovalReview?.origin == .reset }
 
@@ -76,6 +79,10 @@ struct RemoveSheet: View {
 
     /// A clean result is a short confirmation, so the sheet shrinks instead of leaving a blank page.
     private var compactResult: Bool { showsResult && resultSucceeded }
+    private var showsTrashReminder: Bool {
+        !store.restoring && !retryIsPermanent && (trashBin.isWorthEmptying || trashBin.failure != nil)
+    }
+
     private var compactSheet: Bool { compactResult || store.removalProgress != nil }
 
     var body: some View {
@@ -90,7 +97,8 @@ struct RemoveSheet: View {
                 preview
             }
         }
-        .frame(width: compactSheet ? 460 : 718, height: store.removalProgress != nil ? 360 : compactResult ? 300 : 510)
+        .frame(width: compactSheet ? 460 : 718, height: store.removalProgress != nil ? 360
+               : compactResult ? (showsTrashReminder ? 360 : 300) : 510)
         .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.9), value: compactSheet)
         .foregroundStyle(Theme.inkPrimary)
         .background(Theme.canvas)
@@ -218,7 +226,7 @@ struct RemoveSheet: View {
                         .rotationEffect(.degrees(expanded ? 90 : 0)).frame(width: 12)
                         .foregroundStyle(Theme.inkTertiary).accessibilityHidden(true)
                     if let url = group.heading.appURL {
-                        Image(nsImage: WorkspaceIcons.file(url)).resizable().frame(width: 38, height: 38)
+                        Image(nsImage: WorkspaceIcons.thumbnail(url, side: 38)).frame(width: 38, height: 38)
                             .accessibilityHidden(true)
                     } else {
                         InspectorGlyph(symbol: group.heading.symbol, size: 34)
@@ -289,7 +297,7 @@ struct RemoveSheet: View {
             }
             Spacer(minLength: 10)
             if let kind = row.kind {
-                Text(kind).font(.caption).foregroundStyle(Theme.inkTertiary).lineLimit(1)
+                Text(kind).font(Theme.meta).foregroundStyle(Theme.inkTertiary).lineLimit(1)
             }
             if let size = row.size {
                 Text(humanSize(size)).font(.system(size: 11.5, weight: .medium)).monospacedDigit().fixedSize()
@@ -311,12 +319,12 @@ struct RemoveSheet: View {
         let fraction = progress.total > 0 ? min(1, Double(progress.processed) / Double(progress.total)) : 0
         let currentName = progress.currentPath.map { (($0 as NSString).lastPathComponent) }
         return VStack(spacing: 0) {
+            Spacer(minLength: 12)
             RemovalScene(mode: store.restoring ? .restore : permanent ? .erase : .trash,
-                         currentPath: progress.currentPath, paused: progress.stopRequested)
-                .frame(height: 150)
-                .padding(.top, 18)
-            VStack(spacing: 6) {
-                Text(title).font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                         currentPath: progress.currentPath, fraction: fraction, paused: progress.stopRequested)
+                .frame(height: 128)
+            VStack(spacing: 5) {
+                Text(title).font(.system(size: 16, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 if progress.total == 0 {
                     Text(store.restoring ? "正在保存恢复记录…" : "正在保存移除记录…")
                         .font(.callout).foregroundStyle(Theme.inkTertiary)
@@ -334,28 +342,27 @@ struct RemoveSheet: View {
                     GeometryReader { bar in
                         ZStack(alignment: .leading) {
                             Capsule().fill(Theme.inset)
-                            Capsule().fill(LinearGradient(colors: [Theme.accent.opacity(0.75), Theme.accent],
-                                                          startPoint: .leading, endPoint: .trailing))
-                                .frame(width: max(6, bar.size.width * fraction))
+                            Capsule().fill(permanent ? Theme.destructive : Theme.accent)
+                                .frame(width: max(5, bar.size.width * fraction))
                                 .animation(.easeOut(duration: 0.25), value: fraction)
                         }
                     }
-                    .frame(height: 6)
+                    .frame(height: 5)
                     Text("\(progress.processed.formatted()) / \(progress.total.formatted())")
                         .font(.system(size: 11.5, weight: .medium)).monospacedDigit()
                         .foregroundStyle(Theme.inkSecondary)
                         .fixedSize()
                 }
-                .padding(.horizontal, 46).padding(.top, 16)
+                .padding(.horizontal, 64).padding(.top, 20)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("已处理 \(progress.processed) 项，共 \(progress.total) 项")
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 12)
             if progress.total > 0 {
                 Button("停止", action: store.stopRemoval)
                     .buttonStyle(WorkspaceButtonStyle(large: true)).keyboardShortcut(.cancelAction)
                     .disabled(progress.stopRequested)
-                    .padding(.bottom, 20)
+                    .padding(.bottom, 22)
             }
         }
         .frame(maxWidth: .infinity)
@@ -372,7 +379,7 @@ struct RemoveSheet: View {
                                 .resizable().frame(width: 30, height: 30).accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(app.name).font(.body.weight(.medium))
-                                Text(displayPath(app.target.url)).font(.caption).foregroundStyle(Theme.inkTertiary)
+                                Text(displayPath(app.target.url)).font(Theme.meta).foregroundStyle(Theme.inkTertiary)
                                     .lineLimit(1).truncationMode(.middle)
                             }
                         }
@@ -387,9 +394,17 @@ struct RemoveSheet: View {
                 .padding(Theme.inspectorPadding)
             }
             SheetFooter {
-                Button("强制退出并移除", role: .destructive, action: store.forceQuitForRemoval)
+                // Force quitting skips the app's own save prompt, so it asks first.
+                Button("强制退出并移除…", role: .destructive) { confirmsForceQuit = true }
                     .buttonStyle(.borderless).foregroundStyle(Theme.destructiveText)
                     .disabled(store.quittingRemovalApps)
+                    .confirmationDialog("强制退出 \(store.runningRemovalApps.count) 个应用？",
+                                        isPresented: $confirmsForceQuit) {
+                        Button("强制退出并移除", role: .destructive, action: store.forceQuitForRemoval)
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("应用不会询问是否存储，未存储的内容会丢失。")
+                    }
                 Spacer()
                 Button("取消", action: store.cancelRunningRemoval)
                     .buttonStyle(WorkspaceButtonStyle(large: true)).keyboardShortcut(.cancelAction)
@@ -430,6 +445,10 @@ struct RemoveSheet: View {
             }
             .font(.callout).multilineTextAlignment(.center).textSelection(.enabled)
             .padding(.top, 6).padding(.horizontal, 28)
+            if toTrash {
+                TrashReminder(trash: store.trashBin, compact: true)
+                    .padding(.top, 16).padding(.horizontal, 28)
+            }
             Spacer(minLength: 18)
             HStack(spacing: 10) {
                 if toTrash {
@@ -490,7 +509,7 @@ struct RemoveSheet: View {
                                         Text(displayPath(failure.url.deletingLastPathComponent()))
                                             .font(.system(size: 11)).foregroundStyle(Theme.inkTertiary)
                                             .lineLimit(1).truncationMode(.middle)
-                                        Text(failure.message).font(.caption).foregroundStyle(Theme.cautionText)
+                                        Text(failure.message).font(Theme.meta).foregroundStyle(Theme.cautionText)
                                     }
                                     .textSelection(.enabled)
                                     Spacer(minLength: 0)
@@ -637,112 +656,109 @@ struct SheetFooter<Content: View>: View {
 
 /// The small scene shown while files are being moved: documents arc into the Trash, burn away when they
 /// are deleted for good, or rise back out of the Trash into a folder when they are restored.
+/// The removal in progress, told one file at a time: each file the batch handles drops in as its own icon and
+/// slips behind the rim of the target, which gives under it. The target fills from the bottom as the batch
+/// advances, so the scene carries progress even with Reduce Motion, where nothing falls.
 struct RemovalScene: View {
     enum Mode { case trash, erase, restore }
     let mode: Mode
     let currentPath: String?
+    var fraction: Double = 0
     var paused = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = Date.now
+    @State private var drops: [Drop] = []
+    @State private var nextDrop = 0
 
-    private let period = 1.25
-    private let flyers = 3
+    private struct Drop: Identifiable {
+        let id: Int
+        let start: Date
+        let icon: NSImage
+    }
+
+    /// How long the scene stays up however fast the work is: the first file is seen landing.
+    static let minimumDuration: Duration = .milliseconds(1900)
+    /// The sheet is still resizing when the scene appears; the first file falls once it has settled.
+    private static let entrance = 0.28
+    private static let fall = 0.62
+    private static let settle = 0.32
+    /// Files closer together than this fall as a stream; a backlog beyond it is skipped, not queued.
+    private static let gap = 0.16
+    private static let tile: CGFloat = 72
+
+    private var tint: Color { mode == .erase ? Theme.destructive : Theme.accent }
+    private var tintSoft: Color { mode == .erase ? Theme.destructiveSoft : Theme.accentSoft }
+    private var symbol: String { mode == .restore ? "folder.fill" : mode == .erase ? "flame.fill" : "trash.fill" }
 
     var body: some View {
-        let icon = currentPath.map { WorkspaceIcons.file(URL(fileURLWithPath: $0)) }
-        TimelineView(.animation(minimumInterval: 1 / 60, paused: reduceMotion || paused)) { timeline in
-            let time = timeline.date.timeIntervalSinceReferenceDate
+        TimelineView(.animation(minimumInterval: 1 / 60, paused: reduceMotion || paused || drops.isEmpty)) { timeline in
+            let now = timeline.date
             GeometryReader { geometry in
-                let size = geometry.size
-                let bin = CGPoint(x: size.width / 2 + (mode == .restore ? -70 : 60), y: size.height - 46)
-                let folder = CGPoint(x: size.width / 2 + 80, y: size.height - 46)
+                let bin = CGPoint(x: geometry.size.width / 2, y: geometry.size.height - Self.tile / 2 - 14)
                 ZStack {
-                    Ellipse().fill(Theme.accent.opacity(0.08))
-                        .frame(width: 260, height: 26)
-                        .position(x: size.width / 2, y: size.height - 8)
-                    if mode == .restore {
-                        target(symbol: "folder.fill", tint: Theme.accent, bump: bump(time))
-                            .position(folder)
+                    // Drawn before the target, so a falling file disappears behind its rim.
+                    ForEach(drops) { drop in
+                        let t = now.timeIntervalSince(drop.start) / Self.fall
+                        if t >= 0 && t < 1 { falling(drop.icon, t: t, into: bin) }
                     }
-                    target(symbol: mode == .erase ? "flame.fill" : "trash.fill",
-                           tint: mode == .erase ? Theme.destructive : Theme.accent,
-                           bump: mode == .restore ? 0 : bump(time))
-                        .position(bin)
-                    if !reduceMotion {
-                        ForEach(0..<flyers, id: \.self) { index in
-                            let t = progress(time, index)
-                            let lane = CGFloat(index) - 1
-                            let start = mode == .restore
-                                ? CGPoint(x: bin.x, y: bin.y - 20)
-                                : CGPoint(x: size.width / 2 - 150 + lane * 14, y: size.height / 2 - 10 + lane * 22)
-                            let end = mode == .restore ? CGPoint(x: folder.x, y: folder.y - 12) : CGPoint(x: bin.x, y: bin.y - 26)
-                            document(icon: index == 0 ? icon : nil)
-                                .scaleEffect(scale(t))
-                                .rotationEffect(.degrees((mode == .restore ? -1 : 1) * 32 * t))
-                                .opacity(opacity(t))
-                                .position(arc(from: start, to: end, t: t, height: mode == .restore ? 70 : 54))
-                        }
-                    } else {
-                        document(icon: icon).position(x: size.width / 2 - 90, y: size.height / 2)
-                    }
+                    target(squash: squash(now)).position(bin)
                 }
             }
         }
+        .onAppear { enqueue(currentPath) }
+        .onChange(of: currentPath) { path in enqueue(path) }
         .accessibilityHidden(true)
     }
 
-    private func progress(_ time: Double, _ index: Int) -> Double {
-        let shifted = time + Double(index) * period / Double(flyers)
-        return shifted.truncatingRemainder(dividingBy: period) / period
+    private func falling(_ icon: NSImage, t: Double, into bin: CGPoint) -> some View {
+        let start = CGPoint(x: bin.x - 84, y: bin.y - 58)
+        let end = CGPoint(x: bin.x, y: bin.y - Self.tile / 2 + 16)
+        let across = 1 - pow(1 - t, 2)
+        // A short lift off the source, then gravity.
+        let y = start.y + (end.y - start.y) * t * t - 16 * sin(.pi * t) * (1 - t)
+        return Image(nsImage: icon)
+            .frame(width: 34, height: 34)
+            .shadow(color: Theme.cardShadow, radius: 3, y: 2)
+            .scaleEffect(1 - 0.3 * t)
+            .rotationEffect(.degrees(-14 * t))
+            .opacity(min(1, t / 0.12))
+            .position(x: start.x + (end.x - start.x) * across, y: y)
     }
 
-    /// The target gives a small bounce each time a document lands in it.
-    private func bump(_ time: Double) -> CGFloat {
-        let step = period / Double(flyers)
-        let sinceLanding = (time + step).truncatingRemainder(dividingBy: step) / step
-        return sinceLanding < 0.35 ? CGFloat(sin(sinceLanding / 0.35 * .pi)) : 0
-    }
-
-    private func arc(from start: CGPoint, to end: CGPoint, t: Double, height: CGFloat) -> CGPoint {
-        let eased = CGFloat(t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2)
-        let lift = height * 4 * eased * (1 - eased)
-        return CGPoint(x: start.x + (end.x - start.x) * eased, y: start.y + (end.y - start.y) * eased - lift)
-    }
-
-    private func scale(_ t: Double) -> CGFloat {
-        let appear = min(1, t / 0.15)
-        return CGFloat(0.55 + 0.45 * appear) * CGFloat(1 - 0.5 * pow(t, 3))
-    }
-
-    private func opacity(_ t: Double) -> Double {
-        if t < 0.12 { return t / 0.12 }
-        if t > 0.86 { return max(0, (1 - t) / 0.14) }
-        return 1
-    }
-
-    private func document(icon: NSImage?) -> some View {
-        Group {
-            if let icon {
-                Image(nsImage: icon).resizable().interpolation(.high)
-            } else {
-                Image(systemName: "doc.fill").resizable().scaledToFit()
-                    .foregroundStyle(Theme.inkTertiary.opacity(0.55))
-                    .padding(4)
+    private func target(squash: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        return shape.fill(tintSoft)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(tint.opacity(0.16))
+                    .frame(height: Self.tile * min(1, max(0, fraction)))
+                    .animation(.easeOut(duration: 0.4), value: fraction)
             }
+            .clipShape(shape)
+            .overlay { shape.strokeBorder(tint.opacity(0.18), lineWidth: 1) }
+            .overlay { Image(systemName: symbol).font(.system(size: 28, weight: .medium)).foregroundStyle(tint) }
+            .frame(width: Self.tile, height: Self.tile)
+            .shadow(color: tint.opacity(0.16), radius: 12, y: 6)
+            .scaleEffect(x: 1 + 0.05 * squash, y: 1 - 0.07 * squash, anchor: .bottom)
+    }
+
+    /// The give of the target under the files that have just landed.
+    private func squash(_ now: Date) -> CGFloat {
+        drops.reduce(0) { strongest, drop in
+            let since = now.timeIntervalSince(drop.start) - Self.fall
+            guard since >= 0, since < Self.settle else { return strongest }
+            let phase = since / Self.settle
+            return max(strongest, CGFloat(sin(.pi * phase) * (1 - phase)))
         }
-        .frame(width: 38, height: 38)
-        .shadow(color: Theme.cardShadow, radius: 4, y: 2)
     }
 
-    private func target(symbol: String, tint: Color, bump: CGFloat) -> some View {
-        Image(systemName: symbol)
-            .font(.system(size: 34, weight: .medium))
-            .foregroundStyle(.white)
-            .frame(width: 78, height: 78)
-            .background {
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(LinearGradient(colors: [tint.opacity(0.78), tint], startPoint: .top, endPoint: .bottom))
-                    .shadow(color: tint.opacity(0.32), radius: 12, y: 6)
-            }
-            .scaleEffect(x: 1 + 0.06 * bump, y: 1 - 0.07 * bump, anchor: .bottom)
+    private func enqueue(_ path: String?) {
+        guard let path, !reduceMotion else { return }
+        let now = Date.now
+        drops.removeAll { now.timeIntervalSince($0.start) > Self.fall + Self.settle }
+        let start = max(now, appeared.addingTimeInterval(Self.entrance),
+                        drops.last.map { $0.start.addingTimeInterval(Self.gap) } ?? now)
+        guard start.timeIntervalSince(now) < 0.3 else { return }
+        drops.append(Drop(id: nextDrop, start: start, icon: WorkspaceIcons.thumbnail(URL(fileURLWithPath: path), side: 34)))
+        nextDrop += 1
     }
 }

@@ -107,6 +107,8 @@ struct StartupPane: View {
     private var working: Bool { store.scanning || store.startupWorking }
 
     var body: some View {
+        // Filtered and sorted once per drawing; the list, count, groups and selection all read it.
+        let items = self.items
         VStack(spacing: 0) {
             WorkspaceSplit {
                 VStack(spacing: 0) {
@@ -164,13 +166,13 @@ struct StartupPane: View {
             if let error = store.startupError {
                 Divider()
                 HStack {
-                    Text(error).foregroundStyle(.secondary).textSelection(.enabled)
+                    Text(error).foregroundStyle(Theme.inkTertiary).textSelection(.enabled)
                     Spacer()
                     Button("关闭") { store.startupError = nil }
                 }.padding(12)
             } else if let note = store.startupNotes.first {
                 Divider()
-                Text(note).font(.caption).foregroundStyle(.secondary)
+                Text(note).font(Theme.meta).foregroundStyle(Theme.inkTertiary)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)
             }
         }
@@ -231,19 +233,19 @@ struct StartupPane: View {
     private func row(_ item: StartupRecord) -> some View {
         HStack(spacing: 10) {
             Image(systemName: item.kind == .launchDaemon ? "gearshape.2" : "power")
-                .foregroundStyle(.secondary).frame(width: 24).accessibilityHidden(true)
+                .foregroundStyle(Theme.inkTertiary).frame(width: 24).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.name).lineLimit(1).truncationMode(.middle).help(item.name)
                 Text("\(item.kind.rawValue) · \(status(item))")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(Theme.meta).foregroundStyle(Theme.inkTertiary)
                 if let authorization = authorizationText(item) {
                     Text("后台授权 · \(authorization)")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(Theme.meta).foregroundStyle(Theme.inkTertiary)
                 }
             }
             Spacer()
             if sort == .sizeAsc || sort == .sizeDesc {
-                Text(humanSize(item.size)).foregroundStyle(.secondary)
+                Text(humanSize(item.size)).foregroundStyle(Theme.inkTertiary)
             }
             if item.action?.canToggle == true, let enabled = item.enabled {
                 Toggle("启用 \(item.name)", isOn: Binding(get: { enabled }, set: { value in
@@ -352,7 +354,7 @@ struct StartupPane: View {
             WorkspaceFooter {
                 if item.kind == .launchDaemon {
                     Label("影响此 Mac 上的所有用户", systemImage: "lock")
-                        .font(.caption).foregroundStyle(Theme.inkSecondary)
+                        .font(Theme.meta).foregroundStyle(Theme.inkSecondary)
                 }
                 if item.backgroundAuthorization == .requiresApproval {
                     Button("在系统设置中批准", action: openLoginSettings)
@@ -365,7 +367,7 @@ struct StartupPane: View {
         } else if item.action == nil {
             WorkspaceFooter {
                 Text(item.kind == .appLogin ? "后台权限由 macOS 管理" : "启动状态由 macOS 管理")
-                    .font(.caption).foregroundStyle(Theme.inkSecondary)
+                    .font(Theme.meta).foregroundStyle(Theme.inkSecondary)
                 Spacer()
                 Button("在系统设置中管理", action: openLoginSettings)
             }

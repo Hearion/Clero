@@ -39,7 +39,7 @@ struct AISpaceGrowthLine: View {
             let cleaned = "上次清理 \(lastOpenedDescription(status.cleanedAt))"
             Label(status.regrown.map { "\(cleaned) · 已长回 \(humanSize($0))" } ?? cleaned,
                   systemImage: "clock.arrow.circlepath")
-                .font(.caption).monospacedDigit().foregroundStyle(Theme.inkTertiary).lineLimit(1)
+                .font(Theme.meta).monospacedDigit().foregroundStyle(Theme.inkTertiary).lineLimit(1)
                 .help("那次清理移除了 \(humanSize(status.freed))")
         }
     }

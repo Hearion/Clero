@@ -146,7 +146,7 @@ struct AISpacePane: View {
                 Text(entry.name).lineLimit(1)
                 HStack(spacing: 5) {
                     if entry.running { RunningBadge() }
-                    Text(rowCaption(entry)).font(.caption).foregroundStyle(Theme.inkTertiary).lineLimit(1)
+                    Text(rowCaption(entry)).font(Theme.meta).foregroundStyle(Theme.inkTertiary).lineLimit(1)
                 }
             }
             Spacer(minLength: 6)
@@ -221,7 +221,8 @@ private struct AISpaceDetails: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+                // Lazy: session sources list hundreds of rows by month or project.
+                LazyVStack(alignment: .leading, spacing: 20) {
                     heading
                     if entry.leaves.isEmpty && !entry.isMeasured {
                         ProgressLine(text: "正在统计 \(entry.name) 的占用…").frame(height: 160)
@@ -286,7 +287,7 @@ private struct AISpaceDetails: View {
                 ForEach(parts, id: \.safety) { part in
                     Button {
                         collapsed.remove(part.safety)
-                        withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(part.safety, anchor: .top) }
+                        withAnimation(Theme.motion(.easeInOut(duration: 0.25))) { proxy.scrollTo(part.safety, anchor: .top) }
                     } label: {
                         HStack(spacing: 6) {
                             Circle().fill(part.safety.tint).frame(width: 8, height: 8)
@@ -326,16 +327,16 @@ private struct AISpaceDetails: View {
                     }
                 }
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(Theme.motion(.easeInOut(duration: 0.2))) {
                         if isCollapsed { collapsed.remove(safety) } else { collapsed.insert(safety) }
                     }
                 } label: {
                     HStack(spacing: 7) {
                         Circle().fill(safety.tint).frame(width: 8, height: 8)
                         Text(safety.title).font(.system(size: 13, weight: .semibold))
-                        Text(rows.count.formatted()).font(.caption).monospacedDigit().foregroundStyle(Theme.inkTertiary)
+                        Text(rows.count.formatted()).font(Theme.meta).monospacedDigit().foregroundStyle(Theme.inkTertiary)
                         Spacer()
-                        Text(humanSize(leaves.reduce(0) { $0 + $1.size })).font(.caption).monospacedDigit()
+                        Text(humanSize(leaves.reduce(0) { $0 + $1.size })).font(Theme.meta).monospacedDigit()
                             .foregroundStyle(Theme.inkSecondary)
                         Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(Theme.inkTertiary).rotationEffect(.degrees(isCollapsed ? -90 : 0))
@@ -350,7 +351,7 @@ private struct AISpaceDetails: View {
                 Text(entry.kind == .worktrees ? AISpaceLeftoverText.worktreeExplanation(safety) : safety.explanation)
                     .font(.system(size: 11.5)).foregroundStyle(Theme.inkTertiary)
                     .fixedSize(horizontal: false, vertical: true)
-                VStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, leaf in
                         if index > 0 { Divider().padding(.leading, 62) }
                         if leaf.children.isEmpty {
@@ -403,7 +404,7 @@ private struct AISpaceLeafRow: View {
             VStack(alignment: .trailing, spacing: 2) {
                 Text(humanSize(leaf.size)).font(.system(size: 12)).monospacedDigit().foregroundStyle(Theme.inkSecondary)
                 if leaf.safety.isRemovable && leaf.removableSize > 0 && leaf.removableSize < leaf.size {
-                    Text("可清理 \(humanSize(leaf.removableSize))").font(.system(size: 10.5)).monospacedDigit()
+                    Text("可清理 \(humanSize(leaf.removableSize))").font(Theme.meta).monospacedDigit()
                         .foregroundStyle(Theme.inkTertiary)
                 }
             }
@@ -418,7 +419,7 @@ private struct AISpaceLeafRow: View {
 
 private struct RunningBadge: View {
     var body: some View {
-        Text("运行中").font(.system(size: 10, weight: .medium))
+        Text("运行中").font(Theme.metaMedium)
             .foregroundStyle(Theme.cautionText)
             .padding(.horizontal, 5).padding(.vertical, 1)
             .background(Theme.cautionSoft, in: Capsule())
@@ -536,7 +537,7 @@ private struct AISpaceQuitSheet: View {
                 Text(program.appURL == nil
                      ? "\(program.pids.count) 个进程会被结束，清理后不会自动重启"
                      : "清理完会重新打开；有未保存的内容时，它会先问你")
-                    .font(.caption).foregroundStyle(Theme.inkTertiary).lineLimit(1)
+                    .font(Theme.meta).foregroundStyle(Theme.inkTertiary).lineLimit(1)
             }
             Spacer(minLength: 8)
             if waiting {
@@ -544,7 +545,7 @@ private struct AISpaceQuitSheet: View {
             } else if !held.isEmpty {
                 VStack(alignment: .trailing, spacing: 3) {
                     Text(humanSize(Self.size(held))).font(.system(size: 12.5, weight: .semibold)).monospacedDigit()
-                    Text("\(held.count) 个项目").font(.caption).foregroundStyle(Theme.inkTertiary).monospacedDigit()
+                    Text("\(held.count) 个项目").font(Theme.meta).foregroundStyle(Theme.inkTertiary).monospacedDigit()
                 }
             }
         }
@@ -554,8 +555,7 @@ private struct AISpaceQuitSheet: View {
 
     @ViewBuilder private func icon(_ program: AISpaceProgram) -> some View {
         if let url = program.appURL {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
-                .resizable().interpolation(.high).frame(width: 34, height: 34)
+            Image(nsImage: WorkspaceIcons.thumbnail(url, side: 34)).frame(width: 34, height: 34)
                 .accessibilityHidden(true)
         } else {
             Image(systemName: "terminal.fill").font(.system(size: 15, weight: .semibold))

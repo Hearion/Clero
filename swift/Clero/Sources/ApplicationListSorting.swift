@@ -40,10 +40,9 @@ struct ApplicationSortResults: Sendable {
         var result = Self()
         var readAnyPermissionStore = false
         var missedPermissionStore = false
-        for app in apps {
-            if Task.isCancelled { break }
-            let subject = AppPermissionSubject(bundleID: app.bundleID, bundles: app.installations.map(\.path))
-            let snapshot = ApplicationPermissions.read(subject)
+        let subjects = apps.map { AppPermissionSubject(bundleID: $0.bundleID, bundles: $0.installations.map(\.path)) }
+        let snapshots = ApplicationPermissions.readAll(subjects, isCancelled: { Task.isCancelled })
+        for (app, snapshot) in zip(apps, snapshots) {
             if snapshot.readStores > 0 {
                 result.ranks[app.id] = snapshot.rows.count
                 readAnyPermissionStore = true

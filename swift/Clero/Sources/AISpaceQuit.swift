@@ -39,10 +39,15 @@ extension AISpaceQuit {
     @MainActor static func quit(_ programs: [AISpaceProgram], owners: Set<String>,
                                 timeout: TimeInterval = 10) async -> Set<String> {
         var asked: [NSRunningApplication] = []
+        // The list was taken before the user answered; a process id may since belong to something else.
+        // Only ids that still run the same program are signalled.
+        let current = programs.contains { $0.appURL.map(runningApps)?.isEmpty ?? true }
+            ? await self.programs(for: owners) : []
         for program in programs {
             let apps = program.appURL.map(runningApps) ?? []
             if apps.isEmpty {
-                for pid in program.pids { kill(pid, SIGTERM) }
+                let still = Set(current.first { $0.id == program.id }?.pids ?? [])
+                for pid in program.pids where still.contains(pid) { kill(pid, SIGTERM) }
             } else {
                 apps.forEach { $0.terminate() }
                 asked += apps

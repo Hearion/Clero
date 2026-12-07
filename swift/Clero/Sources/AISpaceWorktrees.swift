@@ -196,8 +196,13 @@ struct AgentWorktreeScanner: Sendable {
 
     /// Runs git without letting it write (no index refresh), prompt, or run what a repository configures.
     func run(_ arguments: [String], in folder: URL, timeout: TimeInterval = 10) async -> String? {
-        let fixed = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", folder.path]
-        let environment = ["GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"]
+        let fixed = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                     "-c", "core.attributesFile=/dev/null", "-C", folder.path]
+        // Attributes come from the empty tree, so no `.gitattributes` in a repository found on disk can name
+        // a clean filter for `git status` to run.
+        let environment = ["GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
+                           "GIT_CONFIG_NOSYSTEM": "1",
+                           "GIT_ATTR_SOURCE": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"]
         guard let result = try? await ProcessCommand.run(git, arguments: fixed + arguments, environment: environment,
                                                          timeout: timeout), result.status == 0 else { return nil }
         return String(decoding: result.data, as: UTF8.self)

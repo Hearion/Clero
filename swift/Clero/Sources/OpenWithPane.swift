@@ -15,6 +15,8 @@ struct OpenWithPane: View {
     @State private var order: Order = .count
     @State private var typeSelection: DefaultRecord.ID?
     @State private var applicationSelection: DefaultApplication.ID?
+    /// A double-click asks before the system default changes: it is easy to hit while browsing the list.
+    @State private var pendingDefault: (record: DefaultRecord, app: DefaultApplication)?
 
     private var records: [DefaultRecord] {
         let search = store.search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -92,6 +94,19 @@ struct OpenWithPane: View {
         .onAppear { updateSelection(records) }
         .onChange(of: records.map(\.id)) { _ in updateSelection(records) }
         .onChange(of: selected?.current?.id) { applicationSelection = $0 }
+        .confirmationDialog(pendingDefault.map { "用“\($0.app.name)”打开\($0.record.extensionLabel)文件？" } ?? "",
+                            isPresented: Binding(get: { pendingDefault != nil },
+                                                 set: { if !$0 { pendingDefault = nil } })) {
+            Button("设为默认值") {
+                if let pending = pendingDefault { store.changeDefaultApplication(for: pending.record.id, to: pending.app.url) }
+                pendingDefault = nil
+            }
+            Button("取消", role: .cancel) { pendingDefault = nil }
+        } message: {
+            if let pending = pendingDefault {
+                Text("当前默认：\(pending.record.current?.name ?? "未设置")。之后可以随时改回来。")
+            }
+        }
         .alert("无法更改默认应用程序", isPresented: Binding(
             get: { store.defaultApplicationError != nil },
             set: { if !$0 { store.defaultApplicationError = nil } }
@@ -114,12 +129,12 @@ struct OpenWithPane: View {
             InspectorGlyph(symbol: typeSymbol(record), size: 28)
             VStack(alignment: .leading, spacing: 2) {
                 Text(record.extensionLabel).lineLimit(1).help(record.extensionLabel)
-                Text(record.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(record.name).font(Theme.meta).foregroundStyle(Theme.inkTertiary).lineLimit(1)
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {
                 Text(record.current?.name ?? "未设置").lineLimit(1)
-                Text("\(record.apps.count) 个应用").font(.caption).foregroundStyle(.secondary)
+                Text("\(record.apps.count) 个应用").font(Theme.meta).foregroundStyle(Theme.inkTertiary)
             }
         }
         .padding(.vertical, 5)
@@ -138,16 +153,17 @@ struct OpenWithPane: View {
             List(selection: $applicationSelection) {
                 ForEach(record.apps) { app in
                     HStack(spacing: 10) {
-                        Image(nsImage: WorkspaceIcons.file(app.url))
-                            .resizable().frame(width: 28, height: 28)
+                        Image(nsImage: WorkspaceIcons.thumbnail(app.url, side: 28))
+                            .frame(width: 28, height: 28).accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(app.name)
                             Text(app.url.deletingLastPathComponent().path)
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                .font(Theme.meta).foregroundStyle(Theme.inkTertiary)
+                                .lineLimit(1).truncationMode(.middle)
                         }
                         Spacer()
                         if app.id == record.current?.id {
-                            Text("当前默认").font(.caption).foregroundStyle(.secondary)
+                            Text("当前默认").font(Theme.meta).foregroundStyle(Theme.inkTertiary)
                         }
                     }
                     .tag(app.id)
@@ -170,7 +186,7 @@ struct OpenWithPane: View {
                         }
                     }
                     .simultaneousGesture(TapGesture(count: 2).onEnded {
-                        store.changeDefaultApplication(for: record.id, to: app.url)
+                        if record.current?.url != app.url { pendingDefault = (record, app) }
                     })
                 }
             }.listStyle(.inset).scrollContentBackground(.hidden)
