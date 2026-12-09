@@ -3493,9 +3493,14 @@ final class AppStore: ObservableObject {
             return
         }
         if !restoring {
+            let wasWaiting = !runningRemovalApps.isEmpty
             runningRemovalApps = activeRemovalApplications()
             removalQuitError = nil
-            guard runningRemovalApps.isEmpty else { return }
+            guard runningRemovalApps.isEmpty else {
+                // Pressed again with the apps still open: say so, or the button looks like it did nothing.
+                if wasWaiting { removalQuitError = "这些应用仍在运行。请先退出它们，或使用“强制退出并移除”。" }
+                return
+            }
         }
         guard savedPendingHistory || historyChecked || ensureRemovalHistoryIsWritable() else { return }
         if restoring {
@@ -3726,9 +3731,14 @@ final class AppStore: ObservableObject {
         }
         quittingRemovalApps = true
         removalQuitError = nil
-        for app in active { _ = app.process.forceTerminate() }
-
         removalQuitTask = Task { [weak self] in
+            // Unload the owning launchd jobs first, or a KeepAlive helper comes straight back with a new pid.
+            let pids = Set(active.map(\.id))
+            await Task.detached { RunningRemovalApplication.unloadLaunchdJobs(owning: pids) }.value
+            guard !Task.isCancelled else { return }
+            for app in active where !app.process.isTerminated {
+                if !app.process.forceTerminate() { kill(app.id, SIGKILL) }
+            }
             let deadline = ContinuousClock.now + .seconds(8)
             while active.contains(where: { !$0.process.isTerminated }) && ContinuousClock.now < deadline {
                 do { try await Task.sleep(for: .milliseconds(100)) }

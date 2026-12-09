@@ -40,3 +40,39 @@ struct RunningRemovalApplication: Identifiable {
         }
     }
 }
+
+extension RunningRemovalApplication {
+    /// Unloads the launchd jobs that own these processes. A login item or launch agent with KeepAlive is
+    /// restarted by launchd the moment it is killed, so force quitting alone never gets it to stay down.
+    /// Apps opened from the Dock or Finder are jobs too (`application.*`); those are left to force quit.
+    /// Blocks on `launchctl`, so call it off the main thread.
+    nonisolated static func unloadLaunchdJobs(owning pids: Set<pid_t>) {
+        guard !pids.isEmpty, let list = launchctl(["list"]) else { return }
+        let labels = list.text.split(separator: "\n").compactMap { line -> String? in
+            let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
+            guard fields.count == 3, let pid = pid_t(fields[0]), pids.contains(pid) else { return nil }
+            let label = String(fields[2])
+            return label.hasPrefix("application.") ? nil : label
+        }
+        let domain = "gui/\(getuid())"
+        for label in Set(labels) {
+            if launchctl(["bootout", "\(domain)/\(label)"])?.status != 0 {
+                _ = launchctl(["remove", label])
+            }
+        }
+    }
+
+    private nonisolated static func launchctl(_ arguments: [String]) -> (status: Int32, text: String)? {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = arguments
+        process.standardOutput = pipe
+        process.standardError = pipe
+        process.standardInput = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+}
